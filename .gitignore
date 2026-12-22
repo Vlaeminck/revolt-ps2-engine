@@ -1,0 +1,57 @@
+# Build artifacts & compiled binaries
+build/
+dist/
+*.o
+*.d
+*.a
+*.elf
+*.ELF
+*.iso
+*.ISO
+*.bin
+*.map
+SLHB_000.01
+
+# User-provided copyrighted Re-Volt assets (NEVER commit!)
+assets_revolt/
+iso_root/
+*.w
+*.W
+*.prm
+*.PRM
+*.ncp
+*.NCP
+*.fin
+*.FIN
+*.taz
+*.TAZ
+*.fan
+*.FAN
+*.fob
+*.FOB
+*.inf
+*.INF
+*.m
+*.M
+*.bmp
+*.BMP
+*.r2t
+*.R2T
+*.wav
+*.WAV
+*.adp
+*.ADP
+
+# Python & test scratch outputs
+__pycache__/
+*.py[cod]
+*.ppm
+*.png
+*.jpg
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+.vscode/

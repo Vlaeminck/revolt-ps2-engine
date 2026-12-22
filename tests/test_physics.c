@@ -1,0 +1,250 @@
+#include "common/rv_types.h"
+#include "common/rv_math.h"
+#include "common/rv_arena.h"
+#include "formats/rv_formats.h"
+#include "physics/rv_physics.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+static int g_run = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    g_run++; \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        g_fail++; \
+    } \
+} while (0)
+
+static uint8_t *load_file(const char *path, size_t *out_sz) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = '\0';
+    *out_sz = rd;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    const char *assets = (argc >= 3 && strcmp(argv[1], "--assets") == 0) ? argv[2] : "..";
+    static uint8_t mem[8 * 1024 * 1024];
+    rv_arena_t arena;
+    rv_arena_init(&arena, mem, sizeof(mem));
+
+    char path[512];
+    size_t sz = 0;
+
+    snprintf(path, sizeof(path), "%s/levels/nhood1/Nhood1.inf", assets);
+    uint8_t *inf_raw = load_file(path, &sz);
+    CHECK(inf_raw != NULL, "load Nhood1.inf");
+    rv_track_inf_t inf;
+    CHECK(inf_raw && rv_parse_track_inf((const char *)inf_raw, sz, &inf), "parse Nhood1.inf");
+    free(inf_raw);
+
+    snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.ncp", assets);
+    uint8_t *ncp_raw = load_file(path, &sz);
+    CHECK(ncp_raw != NULL, "load nhood1.ncp");
+    rv_ncp_t ncp;
+    CHECK(ncp_raw && rv_parse_ncp(ncp_raw, sz, &arena, &ncp), "parse nhood1.ncp");
+    free(ncp_raw);
+
+    /* Load nhood1.fin + companion prop .ncp colliders (ramp1, bmw, etc.) */
+    rv_fin_t fin;
+    memset(&fin, 0, sizeof(fin));
+    static rv_ncp_t inst_ncps[64];
+    static char inst_names[64][12];
+    int inst_ncp_count = 0;
+    snprintf(path, sizeof(path), "%s/levels/nhood1/Nhood1.fin", assets);
+    uint8_t *fin_raw = load_file(path, &sz);
+    if (!fin_raw) {
+        snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.fin", assets);
+        fin_raw = load_file(path, &sz);
+    }
+    CHECK(fin_raw != NULL, "load Nhood1.fin");
+    CHECK(fin_raw && rv_parse_fin(fin_raw, sz, &arena, &fin), "parse Nhood1.fin");
+    free(fin_raw);
+
+    int ramp1_inst_idx = -1;
+    int bmw_inst_idx   = -1;
+    for (int32_t i = 0; i < fin.count; ++i) {
+        rv_instance_t *it = &fin.items[i];
+        int found = -1;
+        for (int m = 0; m < inst_ncp_count; ++m) {
+            if (strcmp(inst_names[m], it->name) == 0) { found = m; break; }
+        }
+        if (found < 0 && inst_ncp_count < 64) {
+            char lower[16];
+            size_t k = 0;
+            for (; it->name[k] && k + 1 < sizeof(lower); ++k) {
+                char c = it->name[k];
+                lower[k] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+            }
+            lower[k] = '\0';
+            snprintf(path, sizeof(path), "%s/levels/nhood1/%s.ncp", assets, lower);
+            uint8_t *in_raw = load_file(path, &sz);
+            if (in_raw && rv_parse_ncp(in_raw, sz, &arena, &inst_ncps[inst_ncp_count])) {
+                snprintf(inst_names[inst_ncp_count], sizeof(inst_names[0]), "%s", it->name);
+                found = inst_ncp_count++;
+            }
+            free(in_raw);
+        }
+        it->ncp_idx = found;
+        if (strcmp(it->name, "RAMP1") == 0 && ramp1_inst_idx < 0) ramp1_inst_idx = (int)i;
+        if (strcmp(it->name, "BMW") == 0 && bmw_inst_idx < 0) bmw_inst_idx = (int)i;
+    }
+    rv_inst_colliders_t inst_cols = { &fin, inst_ncps, inst_ncp_count };
+    CHECK(inst_ncp_count >= 5, "loaded nhood1 prop .ncp colliders");
+    CHECK(ramp1_inst_idx >= 0 && fin.items[ramp1_inst_idx].ncp_idx >= 0, "RAMP1 has solid .ncp");
+    CHECK(bmw_inst_idx >= 0 && fin.items[bmw_inst_idx].ncp_idx >= 0, "BMW has solid .ncp");
+
+    snprintf(path, sizeof(path), "%s/cars/rc/Parameters.txt", assets);
+    uint8_t *car_raw = load_file(path, &sz);
+    CHECK(car_raw != NULL, "load RC Parameters.txt");
+    rv_car_params_t params;
+    CHECK(car_raw && rv_parse_car_params((const char *)car_raw, sz, &params), "parse RC Parameters.txt");
+    free(car_raw);
+
+    /* 1. Soak test: 600 frames (10 seconds at 60 Hz) driving RC Bandit on Toys in the Hood! */
+    rv_car_state_t car;
+    rv_car_reset(&car, inf.start_pos, inf.start_rot);
+    rv_chase_cam_t cam;
+    memset(&cam, 0, sizeof(cam));
+
+    const float dt = 1.0f / 60.0f;
+    float max_speed_mph = 0.0f;
+    int grounded_frames = 0;
+    bool all_finite = true;
+
+    for (int frame = 0; frame < 600; ++frame) {
+        rv_car_input_t in;
+        memset(&in, 0, sizeof(in));
+        if (frame < 30) {
+            /* Settle on start line */
+        } else if (frame < 240) {
+            in.throttle = 1.0f;
+        } else if (frame < 360) {
+            in.throttle = 0.85f;
+            in.steer    = 0.55f;
+        } else if (frame < 480) {
+            in.throttle = 0.85f;
+            in.steer    = -0.55f;
+        } else {
+            in.brake = 1.0f;
+        }
+
+        rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+        rv_chase_cam_update(&cam, &car, &ncp, &inst_cols, 0, dt);
+
+        if (car.grounded_count >= 2) grounded_frames++;
+        if (car.speed_mph > max_speed_mph) max_speed_mph = car.speed_mph;
+        if (!isfinite(car.pos.x) || !isfinite(car.pos.y) || !isfinite(car.pos.z) ||
+            !isfinite(car.vel.x) || !isfinite(car.vel.y) || !isfinite(car.vel.z)) {
+            all_finite = false;
+        }
+    }
+
+    float dist_moved = rv_v3_len(rv_v3_sub(car.pos, inf.start_pos));
+    printf("[PHYSICS SOAK] grounded=%d/600, max_mph=%.1f, dist=%.1f, final_pos=(%.1f, %.1f, %.1f), mat=%s\n",
+           grounded_frames, (double)max_speed_mph, (double)dist_moved,
+           (double)car.pos.x, (double)car.pos.y, (double)car.pos.z,
+           rv_material_name(car.surface_material));
+
+    CHECK(all_finite, "all physics positions/velocities finite");
+    CHECK(grounded_frames > 500, "car stayed grounded on nhood1.ncp floor");
+    CHECK(max_speed_mph > 20.0f && max_speed_mph < 60.0f, "car accelerated to realistic RC speed");
+    CHECK(dist_moved > 500.0f, "car actually drove across Toys in the Hood");
+    CHECK(fabsf(car.pos.y - inf.start_pos.y) < 400.0f, "car did not fall through floor");
+
+    /* 2. Sprint 1 Regression Test (Screenshot 1): Drive straight up RAMP1 at (1604, 109, 4284) */
+    if (ramp1_inst_idx >= 0) {
+        const rv_instance_t *ri = &fin.items[ramp1_inst_idx];
+        const rv_ncp_t *rncp = &inst_ncps[ri->ncp_idx];
+        printf("[RAMP1 INFO] pos=(%.1f,%.1f,%.1f) polys=%u bound_r=%.1f\n",
+               (double)ri->pos.x, (double)ri->pos.y, (double)ri->pos.z,
+               (unsigned)rncp->poly_count, (double)rncp->bound_radius);
+
+        /* Spawn right in front of RAMP1 facing +Z (0.0 turns), drive onto ramp */
+        rv_car_reset(&car, rv_v3(1604.0f, 109.0f, 4150.0f), 0.0f);
+        float min_y = car.pos.y;
+        float max_pitch = -10.0f;
+        for (int f = 0; f < 150; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (car.pos.y < min_y) min_y = car.pos.y;
+            if (car.pitch > max_pitch) max_pitch = car.pitch;
+        }
+        printf("[RAMP1 CLIMB] start_y=109.0 -> min_y=%.1f (climbed %.1f units), max_pitch=%.2f rad, end=(%.1f,%.1f,%.1f)\n",
+               (double)min_y, (double)(109.0f - min_y), (double)max_pitch,
+               (double)car.pos.x, (double)car.pos.y, (double)car.pos.z);
+        CHECK(min_y < 40.0f, "car climbed solid RAMP1 instance instead of driving through it");
+        CHECK(max_pitch > 0.12f, "car nose pitched UP while climbing RAMP1");
+    }
+
+    /* 3. Sprint 1 Regression Test: Drive directly into the solid front tire of a parked BMW prop! */
+    if (bmw_inst_idx >= 0) {
+        const rv_instance_t *bi = &fin.items[bmw_inst_idx];
+        /* BMW front tire sits at local x=+352, z=+650 (real ground clearance exists under center!).
+         * Spawn 560 units outside BMW's front-right tire, 25 units above road, aimed straight at it! */
+        float lx = bi->rot[0], lz = bi->rot[2];
+        float fx = bi->rot[6], fz = bi->rot[8];
+        rv_vec3_t tire_ref = rv_v3(bi->pos.x + fx * 650.0f, bi->pos.y, bi->pos.z + fz * 650.0f);
+        rv_vec3_t spawn = rv_v3(tire_ref.x + lx * 560.0f, bi->pos.y - 25.0f, tire_ref.z + lz * 560.0f);
+        float aim_yaw = atan2f(-lx, -lz);
+        rv_car_reset(&car, spawn, aim_yaw / RV_TWO_PI);
+
+        float peak_imp = 0.0f;
+        float min_dist = 1e9f;
+        for (int f = 0; f < 120; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            if (f >= 10) in.throttle = 1.0f;
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (car.collision_impulse > peak_imp) peak_imp = car.collision_impulse;
+            float dx = car.pos.x - tire_ref.x;
+            float dz = car.pos.z - tire_ref.z;
+            float dist_side = fabsf(dx * lx + dz * lz);
+            if (dist_side < min_dist) min_dist = dist_side;
+        }
+        printf("[BMW TIRE SOLID] bmw=(%.1f,%.1f,%.1f) peak_imp=%.1f min_side_dist=%.1f (tire_face=352)\n",
+               (double)bi->pos.x, (double)bi->pos.y, (double)bi->pos.z,
+               (double)peak_imp, (double)min_dist);
+        CHECK(peak_imp > 100.0f, "car registered solid collision impulse against BMW tire");
+        CHECK(min_dist > 330.0f, "car bounced cleanly off solid BMW tire without passing through");
+    }
+
+    /* 4. Sprint 1 Regression Test (Screenshot 2): Dirt slope roll at (-16996, 51, 21541) */
+    {
+        rv_car_reset(&car, rv_v3(-16996.0f, 30.0f, 21541.0f), 0.0f);
+        float max_abs_roll = 0.0f;
+        bool slope_finite = true;
+        for (int f = 0; f < 90; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            if (f > 20) in.throttle = 0.35f;
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (fabsf(car.roll) > max_abs_roll) max_abs_roll = fabsf(car.roll);
+            if (!isfinite(car.pos.y) || !isfinite(car.roll)) slope_finite = false;
+        }
+        printf("[SLOPE ROLL] max_abs_roll=%.3f rad, end=(%.1f,%.1f,%.1f), gnd=%d/4\n",
+               (double)max_abs_roll, (double)car.pos.x, (double)car.pos.y, (double)car.pos.z,
+               car.grounded_count);
+        CHECK(slope_finite, "dirt slope physics finite");
+        CHECK(max_abs_roll > 0.05f, "car tilted laterally (roll) on steep dirt mound");
+    }
+
+    printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);
+    return g_fail ? 1 : 0;
+}

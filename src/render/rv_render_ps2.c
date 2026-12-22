@@ -1,0 +1,376 @@
+#include "render/rv_render.h"
+#include "render/rv_vram.h"
+#include "common/rv_math.h"
+#include "platform/platform.h"
+#include "platform/ps2/ps2_platform.h"
+
+#include <gsKit.h>
+#include <gsInline.h>
+#include <math.h>
+#include <string.h>
+
+/* Per-tpage STQ batch buffers in EE RAM (16-byte aligned, zero malloc!) */
+#define RV_BATCH_MAX_VERTS 1200 /* 400 triangles per batch flush */
+
+static GSPRIMSTQPOINT g_batches[RV_MAX_TPAGES][RV_BATCH_MAX_VERTS] RV_ALIGN(64);
+static int            g_batch_count[RV_MAX_TPAGES];
+
+typedef struct {
+    float x, y, z;
+    float u, v;
+    float r, g, b, a;
+} rv_clip_vtx_t;
+
+static rv_mat4_t         g_view;
+static float             g_proj_x;
+static float             g_proj_y;
+static float             g_half_w;
+static float             g_half_h;
+static float             g_z_near;
+static float             g_z_far;
+static float             g_tan_hx;
+static float             g_tan_hy;
+static float             g_sec_hx;
+static float             g_sec_hy;
+static rv_render_stats_t g_stats;
+
+static void flush_tpage(int tpage) {
+    int count = g_batch_count[tpage];
+    if (count <= 0) return;
+
+    GSGLOBAL *gs = ps2_get_gs_global();
+    GSTEXTURE *tex = rv_vram_get_gs_tex(tpage);
+    if (gs && tex) {
+        gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, count, g_batches[tpage]);
+    }
+    g_batch_count[tpage] = 0;
+}
+
+void rv_render_flush(void) {
+    for (int t = 0; t < RV_MAX_TPAGES; ++t) {
+        if (g_batch_count[t] > 0) {
+            flush_tpage(t);
+        }
+    }
+}
+
+void rv_render_begin(const rv_camera_t *cam) {
+    memset(&g_stats, 0, sizeof(g_stats));
+    for (int t = 0; t < RV_MAX_TPAGES; ++t) {
+        g_batch_count[t] = 0;
+    }
+
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    g_half_w = (float)sw * 0.5f;
+    g_half_h = (float)sh * 0.5f;
+
+    g_z_near = RV_MAX(cam->z_near, 8.0f);
+    g_z_far  = RV_MAX(cam->z_far, g_z_near + 100.0f);
+
+    float fov_rad = RV_CLAMP(cam->fov_y_deg, 30.0f, 110.0f) * RV_DEG2RAD;
+    float tan_hy  = tanf(fov_rad * 0.5f);
+    float aspect  = (float)sw / (float)sh;
+    float tan_hx  = tan_hy * aspect;
+
+    g_tan_hy = tan_hy;
+    g_tan_hx = tan_hx;
+    g_sec_hy = sqrtf(1.0f + tan_hy * tan_hy);
+    g_sec_hx = sqrtf(1.0f + tan_hx * tan_hx);
+
+    g_proj_y = g_half_h / tan_hy;
+    g_proj_x = g_half_w / tan_hx;
+
+    /* Re-Volt world has +Y downwards */
+    rv_mat4_look_at_rv(&g_view, cam->eye, cam->target, rv_v3(0.0f, 1.0f, 0.0f));
+}
+
+static bool sphere_in_frustum(rv_vec3_t center_world, float radius) {
+    rv_vec3_t c = rv_mat4_mul_point(&g_view, center_world);
+    if (c.z + radius < g_z_near) return false;
+    if (c.z - radius > g_z_far)  return false;
+    if (fabsf(c.x) - radius * g_sec_hx > c.z * g_tan_hx + radius) return false;
+    if (fabsf(c.y) - radius * g_sec_hy > c.z * g_tan_hy + radius) return false;
+    return true;
+}
+
+bool rv_render_sphere_visible(rv_vec3_t center_world, float radius) {
+    return sphere_in_frustum(center_world, radius);
+}
+
+static rv_clip_vtx_t lerp_vtx(const rv_clip_vtx_t *a, const rv_clip_vtx_t *b, float t) {
+    rv_clip_vtx_t o;
+    o.x = a->x + (b->x - a->x) * t;
+    o.y = a->y + (b->y - a->y) * t;
+    o.z = a->z + (b->z - a->z) * t;
+    o.u = a->u + (b->u - a->u) * t;
+    o.v = a->v + (b->v - a->v) * t;
+    o.r = a->r + (b->r - a->r) * t;
+    o.g = a->g + (b->g - a->g) * t;
+    o.b = a->b + (b->b - a->b) * t;
+    o.a = a->a + (b->a - a->a) * t;
+    return o;
+}
+
+static int clip_poly_plane(const rv_clip_vtx_t *in, int in_n, rv_clip_vtx_t *out,
+                           float a, float b, float c, float d) {
+    /* Keep vertices where a*x + b*y + c*z + d >= 0 */
+    int out_n = 0;
+    for (int i = 0; i < in_n; ++i) {
+        const rv_clip_vtx_t *cur  = &in[i];
+        const rv_clip_vtx_t *prev = &in[(i + in_n - 1) % in_n];
+        float dc = a * cur->x  + b * cur->y  + c * cur->z  + d;
+        float dp = a * prev->x + b * prev->y + c * prev->z + d;
+        bool cur_in  = (dc >= 0.0f);
+        bool prev_in = (dp >= 0.0f);
+
+        if (cur_in != prev_in) {
+            float denom = dp - dc;
+            float t = (fabsf(denom) > 1e-6f) ? (dp / denom) : 0.0f;
+            if (out_n < 12) out[out_n++] = lerp_vtx(prev, cur, t);
+        }
+        if (cur_in && out_n < 12) {
+            out[out_n++] = *cur;
+        }
+    }
+    return out_n;
+}
+
+static int clip_poly_frustum(const rv_clip_vtx_t *in, int in_n, rv_clip_vtx_t *out) {
+    rv_clip_vtx_t tmp_a[12];
+    rv_clip_vtx_t tmp_b[12];
+
+    /* Clip against near plane first (z >= z_near) */
+    int n = clip_poly_plane(in, in_n, tmp_a, 0.0f, 0.0f, 1.0f, -g_z_near);
+    if (n < 3) return 0;
+
+    /* Clip against 1.25x guardband side/top/bottom frustum planes so huge road/wall
+     * quads near the camera stay 100% inside PS2 GS 12.4 fixed-point bounds! */
+    float gx = g_tan_hx * 1.25f;
+    float gy = g_tan_hy * 1.25f;
+
+    n = clip_poly_plane(tmp_a, n, tmp_b,  1.0f,  0.0f, gx, 0.0f); /* Left   */
+    if (n < 3) return 0;
+    n = clip_poly_plane(tmp_b, n, tmp_a, -1.0f,  0.0f, gx, 0.0f); /* Right  */
+    if (n < 3) return 0;
+    n = clip_poly_plane(tmp_a, n, tmp_b,  0.0f,  1.0f, gy, 0.0f); /* Top    */
+    if (n < 3) return 0;
+    n = clip_poly_plane(tmp_b, n, out,    0.0f, -1.0f, gy, 0.0f); /* Bottom */
+    return n;
+}
+
+static void emit_projected_tri(const rv_clip_vtx_t *v0,
+                               const rv_clip_vtx_t *v1,
+                               const rv_clip_vtx_t *v2,
+                               int tpage,
+                               bool double_sided) {
+    float q0 = 1.0f / v0->z;
+    float q1 = 1.0f / v1->z;
+    float q2 = 1.0f / v2->z;
+
+    float sx0 = g_half_w + v0->x * g_proj_x * q0;
+    float sy0 = g_half_h + v0->y * g_proj_y * q0;
+    float sx1 = g_half_w + v1->x * g_proj_x * q1;
+    float sy1 = g_half_h + v1->y * g_proj_y * q1;
+    float sx2 = g_half_w + v2->x * g_proj_x * q2;
+    float sy2 = g_half_h + v2->y * g_proj_y * q2;
+
+    /* Fast offscreen reject; if any vertex exceeds GS safe guardband, clip in 3D view space */
+    float minx = RV_MIN(sx0, RV_MIN(sx1, sx2));
+    float maxx = RV_MAX(sx0, RV_MAX(sx1, sx2));
+    float miny = RV_MIN(sy0, RV_MIN(sy1, sy2));
+    float maxy = RV_MAX(sy0, RV_MAX(sy1, sy2));
+    if (maxx < -4.0f || minx > 644.0f || maxy < -4.0f || miny > 452.0f) return;
+    if (minx < -1400.0f || maxx > 2040.0f || miny < -1400.0f || maxy > 1848.0f) return;
+
+    if (!double_sided) {
+        float cross = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+        if (cross <= 0.0f) {
+            /* Front-facing Re-Volt (+X right, +Y down) tris have cross > 0 */
+            return;
+        }
+    }
+
+    /* 24-bit hyperbolic GS Z (higher = closer to camera) */
+    int iz0 = (int)(g_z_near * q0 * 16777000.0f);
+    int iz1 = (int)(g_z_near * q1 * 16777000.0f);
+    int iz2 = (int)(g_z_near * q2 * 16777000.0f);
+    iz0 = RV_CLAMP(iz0, 16, 16777000);
+    iz1 = RV_CLAMP(iz1, 16, 16777000);
+    iz2 = RV_CLAMP(iz2, 16, 16777000);
+
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (!gs) return;
+
+    if (tpage >= 0 && tpage < RV_MAX_TPAGES && rv_vram_slot_valid(tpage)) {
+        if (g_batch_count[tpage] + 3 > RV_BATCH_MAX_VERTS) {
+            flush_tpage(tpage);
+        }
+        GSPRIMSTQPOINT *dst = &g_batches[tpage][g_batch_count[tpage]];
+        const rv_clip_vtx_t *vs[3] = { v0, v1, v2 };
+        const float sxs[3] = { sx0, sx1, sx2 };
+        const float sys[3] = { sy0, sy1, sy2 };
+        const int   izs[3] = { iz0, iz1, iz2 };
+        const float qs[3]  = { q0,  q1,  q2  };
+
+        for (int k = 0; k < 3; ++k) {
+            /* Scale vertex RGB for GS MODULATE (0x80 = 1.0x brightness) */
+            uint8_t r = (uint8_t)RV_CLAMP((int)(vs[k]->r * 0.56f), 0, 160);
+            uint8_t g = (uint8_t)RV_CLAMP((int)(vs[k]->g * 0.56f), 0, 160);
+            uint8_t b = (uint8_t)RV_CLAMP((int)(vs[k]->b * 0.56f), 0, 160);
+            uint8_t a = (uint8_t)RV_CLAMP((int)(vs[k]->a * 0.50f), 0, 128);
+            dst[k].rgbaq       = color_to_RGBAQ(r, g, b, a, qs[k]);
+            dst[k].stq.st.s    = vs[k]->u * qs[k];
+            dst[k].stq.st.t    = vs[k]->v * qs[k];
+            dst[k].stq.tag     = GS_ST;
+            dst[k].xyz2        = vertex_to_XYZ2(gs, sxs[k], sys[k], izs[k]);
+        }
+        g_batch_count[tpage] += 3;
+    } else {
+        uint32_t c0 = rv_rgba((uint8_t)v0->r, (uint8_t)v0->g, (uint8_t)v0->b, (uint8_t)v0->a);
+        uint32_t c1 = rv_rgba((uint8_t)v1->r, (uint8_t)v1->g, (uint8_t)v1->b, (uint8_t)v1->a);
+        uint32_t c2 = rv_rgba((uint8_t)v2->r, (uint8_t)v2->g, (uint8_t)v2->b, (uint8_t)v2->a);
+        plat_draw_tri_gouraud_3d(sx0, sy0, iz0, c0, sx1, sy1, iz1, c1, sx2, sy2, iz2, c2);
+    }
+
+    g_stats.tris_submitted++;
+}
+
+static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int forced_tpage) {
+    if (!mesh || mesh->poly_count <= 0 || mesh->vert_count <= 0) return;
+
+    /* Transform mesh vertices into view space (stack buffer for typical small meshes) */
+    rv_vec3_t vbuf[512];
+    bool use_cache = (mesh->vert_count <= 512);
+    if (use_cache) {
+        for (int i = 0; i < mesh->vert_count; ++i) {
+            vbuf[i] = rv_mat4_mul_point(mv, mesh->verts[i].pos);
+        }
+    }
+
+    rv_clip_vtx_t poly_in[4];
+    rv_clip_vtx_t poly_out[12];
+    const float gx = g_tan_hx * 1.25f;
+    const float gy = g_tan_hy * 1.25f;
+
+    for (int p = 0; p < mesh->poly_count; ++p) {
+        const rv_poly_t *poly = &mesh->polys[p];
+        int vc = (poly->type & RV_POLY_QUAD) ? 4 : 3;
+        bool dbl = (poly->type & RV_POLY_DOUBLE_SIDED) != 0;
+        int tpage = (forced_tpage >= 0) ? forced_tpage : (int)poly->tpage;
+
+        int behind = 0;
+        int beyond = 0;
+        bool needs_clip = false;
+        for (int k = 0; k < vc; ++k) {
+            uint16_t vi = poly->vi[k];
+            if (vi >= (uint16_t)mesh->vert_count) { behind = vc; break; }
+            rv_vec3_t vp = use_cache ? vbuf[vi] : rv_mat4_mul_point(mv, mesh->verts[vi].pos);
+            if (vp.z < g_z_near) { behind++; needs_clip = true; }
+            if (vp.z > g_z_far)  beyond++;
+            if (fabsf(vp.x) > vp.z * gx || fabsf(vp.y) > vp.z * gy) {
+                needs_clip = true;
+            }
+
+            uint32_t col = poly->color[k];
+            poly_in[k].x = vp.x;
+            poly_in[k].y = vp.y;
+            poly_in[k].z = vp.z;
+            poly_in[k].u = poly->u[k];
+            poly_in[k].v = poly->v[k];
+            poly_in[k].r = (float)(col & 0xFFu);
+            poly_in[k].g = (float)((col >> 8) & 0xFFu);
+            poly_in[k].b = (float)((col >> 16) & 0xFFu);
+            poly_in[k].a = (float)((col >> 24) & 0xFFu);
+        }
+
+        if (behind == vc || beyond == vc) continue;
+
+        if (!needs_clip) {
+            emit_projected_tri(&poly_in[0], &poly_in[1], &poly_in[2], tpage, dbl);
+            if (vc == 4) {
+                emit_projected_tri(&poly_in[0], &poly_in[2], &poly_in[3], tpage, dbl);
+            }
+        } else {
+            g_stats.tris_clipped++;
+            int out_n = clip_poly_frustum(poly_in, vc, poly_out);
+            for (int k = 1; k + 1 < out_n; ++k) {
+                emit_projected_tri(&poly_out[0], &poly_out[k], &poly_out[k + 1], tpage, dbl);
+            }
+        }
+    }
+}
+
+void rv_render_skybox(const rv_camera_t *cam) {
+    if (!cam) return;
+    if (!rv_vram_slot_valid(RV_TPAGE_SKY_FT)) return;
+
+    /* 6-sided sky cube centered on camera eye (+X right, +Y down, +Z forward) */
+    const float s = 800.0f;
+    static const float FACE_VERTS[6][4][3] = {
+        /* FT (+Z) */ { {-1,-1, 1}, { 1,-1, 1}, { 1, 1, 1}, {-1, 1, 1} },
+        /* BK (-Z) */ { { 1,-1,-1}, {-1,-1,-1}, {-1, 1,-1}, { 1, 1,-1} },
+        /* LT (-X) */ { {-1,-1,-1}, {-1,-1, 1}, {-1, 1, 1}, {-1, 1,-1} },
+        /* RT (+X) */ { { 1,-1, 1}, { 1,-1,-1}, { 1, 1,-1}, { 1, 1, 1} },
+        /* TP (-Y) */ { {-1,-1,-1}, { 1,-1,-1}, { 1,-1, 1}, {-1,-1, 1} },
+        /* BT (+Y) */ { {-1, 1, 1}, { 1, 1, 1}, { 1, 1,-1}, {-1, 1,-1} }
+    };
+    static const float FACE_UV[4][2] = {
+        {0.005f, 0.005f}, {0.995f, 0.005f}, {0.995f, 0.995f}, {0.005f, 0.995f}
+    };
+
+    plat_set_ztest(false);
+    rv_clip_vtx_t pin[4], pout[12];
+
+    for (int f = 0; f < 6; ++f) {
+        int slot = RV_TPAGE_SKY_FT + f;
+        if (!rv_vram_slot_valid(slot)) continue;
+
+        int behind = 0;
+        for (int k = 0; k < 4; ++k) {
+            rv_vec3_t wp = rv_v3(
+                cam->eye.x + FACE_VERTS[f][k][0] * s,
+                cam->eye.y + FACE_VERTS[f][k][1] * s,
+                cam->eye.z + FACE_VERTS[f][k][2] * s
+            );
+            rv_vec3_t vp = rv_mat4_mul_point(&g_view, wp);
+            if (vp.z < g_z_near) behind++;
+            pin[k].x = vp.x; pin[k].y = vp.y; pin[k].z = vp.z;
+            pin[k].u = FACE_UV[k][0]; pin[k].v = FACE_UV[k][1];
+            pin[k].r = 228.0f; pin[k].g = 228.0f; pin[k].b = 228.0f; pin[k].a = 255.0f;
+        }
+        if (behind == 4) continue;
+        int on = clip_poly_frustum(pin, 4, pout);
+        for (int k = 1; k + 1 < on; ++k) {
+            emit_projected_tri(&pout[0], &pout[k], &pout[k + 1], slot, true);
+        }
+        flush_tpage(slot);
+    }
+
+    plat_set_ztest(true);
+}
+
+void rv_render_world(const rv_world_t *world) {
+    if (!world || !world->meshes) return;
+
+    for (int32_t m = 0; m < world->mesh_count; ++m) {
+        const rv_mesh_t *mesh = &world->meshes[m];
+        g_stats.meshes_tested++;
+        if (!sphere_in_frustum(mesh->bound_center, mesh->bound_radius)) {
+            continue;
+        }
+        g_stats.meshes_visible++;
+        render_mesh_internal(mesh, &g_view, -1);
+    }
+}
+
+void rv_render_mesh_transformed(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx, int forced_tpage) {
+    if (!mesh || !model_mtx) return;
+    rv_mat4_t mv;
+    rv_mat4_mul(&mv, &g_view, model_mtx);
+    render_mesh_internal(mesh, &mv, forced_tpage);
+}
+
+const rv_render_stats_t *rv_render_get_stats(void) {
+    return &g_stats;
+}
