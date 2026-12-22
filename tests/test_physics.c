@@ -76,6 +76,7 @@ int main(int argc, char **argv) {
     free(fin_raw);
 
     int ramp1_inst_idx = -1;
+    int ramp3_inst_idx = -1;
     int bmw_inst_idx   = -1;
     for (int32_t i = 0; i < fin.count; ++i) {
         rv_instance_t *it = &fin.items[i];
@@ -101,11 +102,13 @@ int main(int argc, char **argv) {
         }
         it->ncp_idx = found;
         if (strcmp(it->name, "RAMP1") == 0 && ramp1_inst_idx < 0) ramp1_inst_idx = (int)i;
+        if (strcmp(it->name, "RAMP3") == 0 && ramp3_inst_idx < 0) ramp3_inst_idx = (int)i;
         if (strcmp(it->name, "BMW") == 0 && bmw_inst_idx < 0) bmw_inst_idx = (int)i;
     }
     rv_inst_colliders_t inst_cols = { &fin, inst_ncps, inst_ncp_count };
     CHECK(inst_ncp_count >= 5, "loaded nhood1 prop .ncp colliders");
     CHECK(ramp1_inst_idx >= 0 && fin.items[ramp1_inst_idx].ncp_idx >= 0, "RAMP1 has solid .ncp");
+    CHECK(ramp3_inst_idx >= 0 && fin.items[ramp3_inst_idx].ncp_idx >= 0, "RAMP3 has solid .ncp");
     CHECK(bmw_inst_idx >= 0 && fin.items[bmw_inst_idx].ncp_idx >= 0, "BMW has solid .ncp");
 
     snprintf(path, sizeof(path), "%s/cars/rc/Parameters.txt", assets);
@@ -114,6 +117,20 @@ int main(int argc, char **argv) {
     rv_car_params_t params;
     CHECK(car_raw && rv_parse_car_params((const char *)car_raw, sz, &params), "parse RC Parameters.txt");
     free(car_raw);
+
+    snprintf(path, sizeof(path), "%s/cars/cougar/parameters.txt", assets);
+    uint8_t *cougar_raw = load_file(path, &sz);
+    if (!cougar_raw) { snprintf(path, sizeof(path), "%s/cars/cougar/Parameters.txt", assets); cougar_raw = load_file(path, &sz); }
+    rv_car_params_t cougar_params;
+    CHECK(cougar_raw && rv_parse_car_params((const char *)cougar_raw, sz, &cougar_params), "parse Cougar parameters.txt");
+    free(cougar_raw);
+
+    snprintf(path, sizeof(path), "%s/cars/mouse/parameters.txt", assets);
+    uint8_t *mouse_raw = load_file(path, &sz);
+    if (!mouse_raw) { snprintf(path, sizeof(path), "%s/cars/mouse/Parameters.txt", assets); mouse_raw = load_file(path, &sz); }
+    rv_car_params_t mouse_params;
+    CHECK(mouse_raw && rv_parse_car_params((const char *)mouse_raw, sz, &mouse_params), "parse Mouse parameters.txt");
+    free(mouse_raw);
 
     /* 1. Soak test: 600 frames (10 seconds at 60 Hz) driving RC Bandit on Toys in the Hood! */
     rv_car_state_t car;
@@ -243,6 +260,129 @@ int main(int argc, char **argv) {
                car.grounded_count);
         CHECK(slope_finite, "dirt slope physics finite");
         CHECK(max_abs_roll > 0.05f, "car tilted laterally (roll) on steep dirt mound");
+        CHECK(car.pos.y > -80.0f, "car stayed planted on dirt mound without suspension launch");
+    }
+
+    /* 5. High-Speed Thin Ramp Test (User Screenshot: Cougar at full speed hitting RAMP3!) */
+    if (ramp3_inst_idx >= 0) {
+        const rv_instance_t *r3 = &fin.items[ramp3_inst_idx];
+        /* RAMP3 top face rises along +local_Z = (rot[6], rot[7], rot[8]) from z=-194 to z=+117!
+         * Spawn Cougar 620 units BEFORE the ramp bottom lip along -local_Z so it hits RAMP3 at >30 MPH! */
+        float fx = r3->rot[6], fz = r3->rot[8];
+        float flen = sqrtf(fx * fx + fz * fz);
+        if (flen > 1e-4f) { fx /= flen; fz /= flen; }
+        rv_vec3_t spawn = rv_v3(r3->pos.x - fx * 620.0f, r3->pos.y - 20.0f, r3->pos.z - fz * 620.0f);
+        float aim_yaw = atan2f(fx, fz);
+        rv_car_reset(&car, spawn, aim_yaw / RV_TWO_PI);
+
+        float entry_mph = 0.0f;
+        float min_y = car.pos.y;
+        float max_pitch = -10.0f;
+        float min_vy = 0.0f;
+        for (int f = 0; f < 130; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            rv_car_step(&car, &cougar_params, &ncp, &inst_cols, &in, dt);
+            if (f < 35 && car.speed_mph > entry_mph) entry_mph = car.speed_mph;
+            if (car.pos.y < min_y) min_y = car.pos.y;
+            if (car.pitch > max_pitch) max_pitch = car.pitch;
+            if (car.vel.y < min_vy) min_vy = car.vel.y;
+        }
+        printf("[RAMP3 HIGH-SPEED COUGAR] entry=%.1fmph -> min_y=%.1f (climbed %.1fu), max_pitch=%.2f rad, launch_vy=%.1f\n",
+               (double)entry_mph, (double)min_y, (double)(r3->pos.y - min_y),
+               (double)max_pitch, (double)min_vy);
+        CHECK(entry_mph > 25.0f, "Cougar hit RAMP3 at genuinely high speed");
+        CHECK(min_y < r3->pos.y - 120.0f, "Cougar climbed & launched off thin RAMP3 at high speed (zero tunneling!)");
+        CHECK(max_pitch > 0.22f, "Cougar pitched nose UP cleanly along RAMP3");
+        CHECK(min_vy < -200.0f, "Cougar gained real upward launch velocity on RAMP3");
+    }
+
+    /* 6. Mass-Dependent Uphill Gravity & Rollback Test (Light RC Bandit vs Heavy Mouse on RAMP3) */
+    if (ramp3_inst_idx >= 0) {
+        const rv_instance_t *r3 = &fin.items[ramp3_inst_idx];
+        float fx = r3->rot[6], fz = r3->rot[8];
+        float flen = sqrtf(fx * fx + fz * fz);
+        if (flen > 1e-4f) { fx /= flen; fz /= flen; }
+        /* Place BOTH cars at the exact same spot on the lower half of RAMP3 facing uphill */
+        rv_vec3_t on_ramp = rv_v3(r3->pos.x - fx * 90.0f, r3->pos.y - 75.0f, r3->pos.z - fz * 90.0f);
+        float aim_yaw = atan2f(fx, fz);
+        rv_car_state_t rc_c, ms_c;
+        rv_car_reset(&rc_c, on_ramp, aim_yaw / RV_TWO_PI);
+        rv_car_reset(&ms_c, on_ramp, aim_yaw / RV_TWO_PI);
+        /* Settle 10 frames then give BOTH identical 600 u/s uphill impulse and coast 22 frames */
+        for (int f = 0; f < 32; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            if (f == 10) {
+                rc_c.vel = rv_v3(fx * 520.0f, -300.0f, fz * 520.0f);
+                ms_c.vel = rv_v3(fx * 520.0f, -300.0f, fz * 520.0f);
+            }
+            rv_car_step(&rc_c, &params, &ncp, &inst_cols, &in, dt);
+            rv_car_step(&ms_c, &mouse_params, &ncp, &inst_cols, &in, dt);
+        }
+        printf("[MASS SLOPE] coasting uphill 0.37s on RAMP3: RC(m=%.1f) v_fwd=%.1f vs Mouse(m=%.1f) v_fwd=%.1f\n",
+               (double)params.mass, (double)rc_c.speed_units,
+               (double)mouse_params.mass, (double)ms_c.speed_units);
+        CHECK(rc_c.speed_units < 450.0f && ms_c.speed_units < 450.0f, "uphill gravity slows cars on ramps");
+        CHECK(ms_c.speed_units < rc_c.speed_units - 25.0f, "heavier Mouse loses more speed uphill than lighter RC Bandit");
+    }
+
+    /* 7. Per-Car Physics Differentiation: TopSpeed, Launch Accel & Braking (Cougar vs RC vs Mouse) */
+    {
+        rv_car_state_t c_rc, c_cougar, c_mouse;
+        rv_car_reset(&c_rc,     inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_cougar, inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_mouse,  inf.start_pos, inf.start_rot);
+
+        float rc_1s = 0.0f, cougar_1s = 0.0f, mouse_1s = 0.0f;
+        float rc_top = 0.0f, cougar_top = 0.0f, mouse_top = 0.0f;
+        for (int f = 0; f < 220; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            if (f >= 10) in.throttle = 1.0f;
+            rv_car_step(&c_rc,     &params,        &ncp, &inst_cols, &in, dt);
+            rv_car_step(&c_cougar, &cougar_params, &ncp, &inst_cols, &in, dt);
+            rv_car_step(&c_mouse,  &mouse_params,  &ncp, &inst_cols, &in, dt);
+            if (f == 70) {
+                rc_1s     = c_rc.speed_mph;
+                cougar_1s = c_cougar.speed_mph;
+                mouse_1s  = c_mouse.speed_mph;
+            }
+            if (c_rc.speed_mph > rc_top)         rc_top     = c_rc.speed_mph;
+            if (c_cougar.speed_mph > cougar_top) cougar_top = c_cougar.speed_mph;
+            if (c_mouse.speed_mph > mouse_top)   mouse_top  = c_mouse.speed_mph;
+        }
+        /* Now brake test from equal 28 MPH straight speed */
+        rv_car_reset(&c_rc,    inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_mouse, inf.start_pos, inf.start_rot);
+        for (int f = 0; f < 10; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            rv_car_step(&c_rc, &params, &ncp, &inst_cols, &in, dt);
+            rv_car_step(&c_mouse, &mouse_params, &ncp, &inst_cols, &in, dt);
+        }
+        float sy = sinf(c_rc.yaw), cy = cosf(c_rc.yaw);
+        c_rc.vel    = rv_v3(sy * 1176.0f, 0.0f, cy * 1176.0f);
+        c_mouse.vel = rv_v3(sy * 1176.0f, 0.0f, cy * 1176.0f);
+        c_rc.speed_units    = 1176.0f;
+        c_mouse.speed_units = 1176.0f;
+        rv_vec3_t rc_bstart = c_rc.pos, ms_bstart = c_mouse.pos;
+        for (int f = 0; f < 45; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            in.brake = 1.0f;
+            if (c_rc.speed_units > 5.0f)    rv_car_step(&c_rc, &params, &ncp, &inst_cols, &in, dt);
+            if (c_mouse.speed_units > 5.0f) rv_car_step(&c_mouse, &mouse_params, &ncp, &inst_cols, &in, dt);
+        }
+        float rc_stop_d = rv_v3_len(rv_v3_sub(c_rc.pos, rc_bstart));
+        float ms_stop_d = rv_v3_len(rv_v3_sub(c_mouse.pos, ms_bstart));
+
+        printf("[PER-CAR] 1s_launch: RC=%.1f Cougar=%.1f Mouse=%.1f | top: RC=%.1f Cougar=%.1f Mouse=%.1f | brake_dist: RC=%.1f Mouse=%.1f\n",
+               (double)rc_1s, (double)cougar_1s, (double)mouse_1s,
+               (double)rc_top, (double)cougar_top, (double)mouse_top,
+               (double)rc_stop_d, (double)ms_stop_d);
+        CHECK(cougar_top > rc_top + 6.0f, "Cougar (TopSpeed 49) is clearly faster than RC Bandit (33.5)");
+        CHECK(rc_1s > mouse_1s + 1.0f, "lighter/quicker RC Bandit launches faster than heavy Mouse");
+        CHECK(rc_stop_d < ms_stop_d - 20.0f, "lighter RC Bandit brakes in shorter distance than heavy Mouse");
     }
 
     printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);

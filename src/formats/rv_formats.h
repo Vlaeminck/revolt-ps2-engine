@@ -138,6 +138,8 @@ typedef struct {
     char             models[19][64];
     char             tpage_path[64];
     float            top_end;
+    float            acc;
+    int              trans;      /* 0 = 4WD, 1 = FWD, 2 = RWD (hint; IsPowered is authoritative) */
     float            top_speed;
     float            steer_rate;
     float            steer_mod;
@@ -147,6 +149,8 @@ typedef struct {
     float            mass;
     float            body_grip;
     float            resistance;
+    float            spring_stiffness[4];
+    float            spring_damping[4];
     rv_wheel_param_t wheels[4];
 } rv_car_params_t;
 

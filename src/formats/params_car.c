@@ -119,11 +119,16 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
     /* Sensible defaults */
     rv_strcopy(out->name, sizeof(out->name), "RC CAR");
     out->top_speed     = 33.0f;
+    out->acc           = 5.5f;
     out->steer_rate    = 3.0f;
     out->steer_mod     = 0.4f;
     out->engine_rate   = 4.5f;
     out->downforce_mod = 2.0f;
     out->mass          = 1.2f;
+    for (int i = 0; i < 4; ++i) {
+        out->spring_stiffness[i] = 500.0f;
+        out->spring_damping[i]   = 10.0f;
+    }
 
     rv_tok_t tok = { text, text + size };
     char key[96];
@@ -147,6 +152,10 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
             }
         } else if (rv_strcasecmp(key, "TopEnd") == 0) {
             out->top_end = next_float(&tok);
+        } else if (rv_strcasecmp(key, "Acc") == 0) {
+            out->acc = next_float(&tok);
+        } else if (rv_strcasecmp(key, "Trans") == 0) {
+            out->trans = next_int(&tok);
         } else if (rv_strcasecmp(key, "TopSpeed") == 0) {
             out->top_speed = next_float(&tok);
         } else if (rv_strcasecmp(key, "SteerRate") == 0) {
@@ -194,8 +203,20 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                     skip_block(&tok);
                 }
             }
-        } else if (rv_strcasecmp(key, "SPRING") == 0 ||
-                   rv_strcasecmp(key, "PIN") == 0 ||
+        } else if (rv_strcasecmp(key, "SPRING") == 0) {
+            int sidx = next_int(&tok);
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                if (sidx >= 0 && sidx < 4) {
+                    while (next_token(&tok, val, sizeof(val))) {
+                        if (val[0] == '}') break;
+                        if (rv_strcasecmp(val, "Stiffness") == 0) out->spring_stiffness[sidx] = next_float(&tok);
+                        else if (rv_strcasecmp(val, "Damping") == 0) out->spring_damping[sidx] = next_float(&tok);
+                    }
+                } else {
+                    skip_block(&tok);
+                }
+            }
+        } else if (rv_strcasecmp(key, "PIN") == 0 ||
                    rv_strcasecmp(key, "AXLE") == 0 ||
                    rv_strcasecmp(key, "SPINNER") == 0 ||
                    rv_strcasecmp(key, "AERIAL") == 0 ||
