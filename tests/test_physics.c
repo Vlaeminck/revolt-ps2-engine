@@ -385,6 +385,63 @@ int main(int argc, char **argv) {
         CHECK(rc_stop_d < ms_stop_d - 20.0f, "lighter RC Bandit brakes in shorter distance than heavy Mouse");
     }
 
+    /* 8. User Screenshot Test: Supermarket 2 Ramp p[187] at (3407, -14, -14103) with Cougar! */
+    {
+        snprintf(path, sizeof(path), "%s/levels/market2/market2.ncp", assets);
+        uint8_t *m2_raw = load_file(path, &sz);
+        CHECK(m2_raw != NULL, "load market2.ncp");
+        rv_ncp_t m2_ncp;
+        CHECK(m2_raw && rv_parse_ncp(m2_raw, sz, &arena, &m2_ncp), "parse market2.ncp");
+        free(m2_raw);
+
+        /* Ramp p[187] runs from x=3375 (y=0) up to x=3000 (y=-250) along -X (yaw = -PI/2 = 0.75 turns).
+         * Spawn Cougar 800 units ahead at x=4200, z=-14125, drive full throttle straight up & jump! */
+        rv_car_reset(&car, rv_v3(4200.0f, -14.0f, -14125.0f), 0.75f);
+        float peak_entry = 0.0f, min_y = 0.0f, min_vy = 0.0f, max_pitch = -10.0f;
+        for (int f = 0; f < 130; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            rv_car_step(&car, &cougar_params, &m2_ncp, NULL, &in, dt);
+            if (car.pos.x > 3375.0f && car.speed_mph > peak_entry) peak_entry = car.speed_mph;
+            if (car.pos.y < min_y) min_y = car.pos.y;
+            if (car.vel.y < min_vy) min_vy = car.vel.y;
+            if (car.pitch > max_pitch) max_pitch = car.pitch;
+        }
+        printf("[MARKET2 RAMP COUGAR] entry=%.1fmph -> min_y=%.1f (ramp top=-250), launch_vy=%.1f, pitch=%.2f, end_x=%.0f\n",
+               (double)peak_entry, (double)min_y, (double)min_vy, (double)max_pitch, (double)car.pos.x);
+        CHECK(min_y < -250.0f, "Cougar climbed & jumped cleanly off Supermarket 2 ramp (not stopped at base!)");
+        CHECK(min_vy < -350.0f, "Cougar launched into the air off Supermarket 2 ramp");
+        CHECK(car.pos.x < 2800.0f, "Cougar cleared well past the top of Supermarket 2 ramp");
+    }
+
+    /* 9. User Screenshot Test: Toys in the Hood Dirt Pit (-17297, 562, 21157) with Toyeca! */
+    {
+        snprintf(path, sizeof(path), "%s/cars/toyeca/parameters.txt", assets);
+        uint8_t *ty_raw = load_file(path, &sz);
+        if (!ty_raw) { snprintf(path, sizeof(path), "%s/cars/toyeca/Parameters.txt", assets); ty_raw = load_file(path, &sz); }
+        rv_car_params_t toyeca_params;
+        CHECK(ty_raw && rv_parse_car_params((const char *)ty_raw, sz, &toyeca_params), "parse Toyeca parameters.txt");
+        free(ty_raw);
+
+        /* Spawn Toyeca at (-17297, 550, 21157) facing +X (0.25 turns) straight up the 49-deg dirt bank */
+        rv_car_reset(&car, rv_v3(-17297.0f, 550.0f, 21157.0f), 0.25f);
+        float min_y = car.pos.y, max_mph = 0.0f;
+        for (int f = 0; f < 140; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            rv_car_step(&car, &toyeca_params, &ncp, &inst_cols, &in, dt);
+            if (car.pos.y < min_y) min_y = car.pos.y;
+            if (car.speed_mph > max_mph) max_mph = car.speed_mph;
+        }
+        printf("[DIRT PIT TOYECA] start_y=550 -> min_y=%.1f (climbed %.1fu), max_mph=%.1f, end=(%.0f,%.0f,%.0f)\n",
+               (double)min_y, (double)(550.0f - min_y), (double)max_mph,
+               (double)car.pos.x, (double)car.pos.y, (double)car.pos.z);
+        CHECK(min_y < 200.0f, "Toyeca climbed cleanly out of Toys in the Hood dirt pit");
+        CHECK(max_mph > 12.0f, "Toyeca accelerated cleanly up the steep dirt embankment");
+    }
+
     printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);
     return g_fail ? 1 : 0;
 }

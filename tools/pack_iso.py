@@ -94,12 +94,20 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
                     continue
                 seen.add(key)
                 short_u = nm.upper()[:8]
+                # .fin truncates long prop names to 8 chars (e.g. WHITEPOS -> whitepost.prm, BARRIERP -> barrierpole.prm)
                 prm = find_ci(tdir, f"{key}.prm")
+                if not prm:
+                    for cand in sorted(tdir.iterdir()):
+                        if cand.is_file() and cand.suffix.lower() == ".prm" and cand.stem.lower()[:8] == key[:8]:
+                            prm = cand
+                            break
                 if prm and prm.stat().st_size > 4:
                     inst_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(prm, inst_dir / f"{short_u}.PRM")
                     inst_models += 1
                 ncp_inst = find_ci(tdir, f"{key}.ncp")
+                if not ncp_inst and prm:
+                    ncp_inst = find_ci(tdir, f"{prm.stem.lower()}.ncp")
                 if ncp_inst and ncp_inst.stat().st_size >= 114:
                     inst_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ncp_inst, inst_dir / f"{short_u}.NCP")

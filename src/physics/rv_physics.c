@@ -215,6 +215,31 @@ static bool raycast_ncp_down(const rv_ncp_t *ncp,
 }
 
 static void push_car_from_plane(rv_car_state_t *car, rv_vec3_t n, float pen, bool is_driveable_slope) {
+    if (is_driveable_slope) {
+        /* Pure vertical climb onto driveable ramp/slope (ZERO backward horizontal push!) */
+        float inv_ny = 1.0f / RV_MAX(-n.y, 0.35f);
+        float lift = RV_MIN(pen * inv_ny, 24.0f);
+        car->pos.y -= lift;
+
+        /* Redirect incoming velocity smoothly onto the ramp plane while PRESERVING speed! */
+        float vn = car->vel.x * n.x + car->vel.y * n.y + car->vel.z * n.z;
+        if (vn < 0.0f) {
+            float spd_before = rv_v3_len(car->vel);
+            car->vel.x -= vn * n.x;
+            car->vel.y -= vn * n.y;
+            car->vel.z -= vn * n.z;
+            float spd_after = rv_v3_len(car->vel);
+            if (spd_after > 10.0f && spd_before > spd_after) {
+                /* Retain 98% of entry momentum up the ramp for smooth Re-Volt jumps */
+                float scale = (spd_before * 0.98f) / spd_after;
+                car->vel.x *= scale;
+                car->vel.y *= scale;
+                car->vel.z *= scale;
+            }
+        }
+        return;
+    }
+
     car->pos.x += n.x * pen;
     car->pos.y += n.y * pen;
     car->pos.z += n.z * pen;
@@ -222,25 +247,15 @@ static void push_car_from_plane(rv_car_state_t *car, rv_vec3_t n, float pen, boo
     float vn = car->vel.x * n.x + car->vel.y * n.y + car->vel.z * n.z;
     if (vn < 0.0f) {
         float imp = -vn;
-        if (is_driveable_slope) {
-            /* Smoothly deflect velocity onto the ramp/slope surface without wall-bounce! */
-            car->vel.x -= vn * n.x;
-            car->vel.y -= vn * n.y;
-            car->vel.z -= vn * n.z;
-            if (imp > 240.0f && imp * 0.5f > car->collision_impulse) {
-                car->collision_impulse = imp * 0.5f;
-            }
-        } else {
-            if (imp > car->collision_impulse) {
-                car->collision_impulse = imp;
-            }
-            float restitution = 0.20f;
-            car->vel.x -= (1.0f + restitution) * vn * n.x;
-            car->vel.y -= (1.0f + restitution) * vn * n.y;
-            car->vel.z -= (1.0f + restitution) * vn * n.z;
-            car->vel.x *= 0.96f;
-            car->vel.z *= 0.96f;
+        if (imp > car->collision_impulse) {
+            car->collision_impulse = imp;
         }
+        float restitution = 0.20f;
+        car->vel.x -= (1.0f + restitution) * vn * n.x;
+        car->vel.y -= (1.0f + restitution) * vn * n.y;
+        car->vel.z -= (1.0f + restitution) * vn * n.z;
+        car->vel.x *= 0.96f;
+        car->vel.z *= 0.96f;
     }
 }
 
@@ -576,16 +591,16 @@ static void car_substep(rv_car_state_t *car,
         float speed_ratio = RV_CLAMP(fabsf(v_fwd) / max_fwd_speed, 0.0f, 1.2f);
         float aero_grip   = 1.0f + downforce * 0.06f * speed_ratio * speed_ratio;
 
-        /* 2WD vs 4WD traction: ratio of powered wheels currently touching the ground */
-        float drive_ratio = (powered_total > 0)
+        /* 2WD vs 4WD traction: 4WD keeps fuller climb grip on bumps/creases without stalling 2WD */
+        float raw_ratio = (powered_total > 0)
             ? ((float)powered_grounded / (float)powered_total)
             : ((float)grounded * 0.25f);
-        drive_ratio = RV_CLAMP(drive_ratio, 0.35f, 1.0f);
+        float drive_ratio = 0.65f + 0.35f * RV_CLAMP(raw_ratio, 0.0f, 1.0f);
 
         /* Per-car launch & acceleration curve driven by Acc, EngineRate, Mass & Grip */
         float mass_accel_mul = 1.32f / (0.62f + 0.45f * mass);
         float eng_rate_mul   = RV_CLAMP(0.84f + params->engine_rate * 0.032f, 0.85f, 1.32f);
-        float base_accel     = (580.0f + acc_stat * 235.0f) * mass_accel_mul * eng_rate_mul * drive_ratio;
+        float base_accel     = (640.0f + acc_stat * 245.0f) * mass_accel_mul * eng_rate_mul * drive_ratio;
 
         if (in->throttle > 0.01f) {
             float signed_ratio = RV_CLAMP(v_fwd / max_fwd_speed, -0.5f, 1.08f);
@@ -613,10 +628,11 @@ static void car_substep(rv_car_state_t *car,
             }
         }
 
-        /* Mass-dependent slope gravity: uphill slows heavy cars more, downhill accelerates!
-         * t_fwd.y < 0 when climbing uphill (-Y is up), > 0 when descending downhill. */
-        float slope_grav_fwd = RV_GRAVITY * t_fwd.y * (0.72f + 0.28f * mass);
-        float slope_grav_lat = RV_GRAVITY * t_right.y * 0.65f;
+        /* Mass-dependent RC slope gravity:
+         * Heavy cars noticeably lose more speed climbing ramps & roll backward if coasting,
+         * while RC high torque-to-weight still climbs 35-50 deg ramps/dirt banks and launches! */
+        float slope_grav_fwd = 680.0f * t_fwd.y * (0.65f + 0.35f * mass);
+        float slope_grav_lat = 520.0f * t_right.y;
         v_fwd += slope_grav_fwd * dt;
         v_lat += slope_grav_lat * dt;
 

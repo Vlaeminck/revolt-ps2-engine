@@ -517,17 +517,19 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     }
     rv_render_world(&g_world);
 
-    /* Render visible .fin track instances (start arch, parked cars, trees, props) */
+    /* Render visible .fin track instances (start arch, parked cars, trees, ramps, props) */
     for (int32_t i = 0; i < g_fin.count; ++i) {
         const rv_instance_t *it = &g_fin.items[i];
         if (it->model_idx < 0 || it->model_idx >= g_inst_model_count) continue;
         const rv_mesh_t *im = &g_inst_models[it->model_idx].mesh;
-        if (!rv_render_sphere_visible(it->pos, im->bound_radius + 80.0f)) continue;
         rv_mat4_t mtx;
         rv_mat4_identity(&mtx);
         mtx.m[0][0] = it->rot[0]; mtx.m[0][1] = it->rot[3]; mtx.m[0][2] = it->rot[6]; mtx.m[0][3] = it->pos.x;
         mtx.m[1][0] = it->rot[1]; mtx.m[1][1] = it->rot[4]; mtx.m[1][2] = it->rot[7]; mtx.m[1][3] = it->pos.y;
         mtx.m[2][0] = it->rot[2]; mtx.m[2][1] = it->rot[5]; mtx.m[2][2] = it->rot[8]; mtx.m[2][3] = it->pos.z;
+        /* Transform mesh bounding center to world space (trees/houses/BMWs are offset from origin!) */
+        rv_vec3_t world_center = rv_mat4_mul_point(&mtx, im->bound_center);
+        if (!rv_render_sphere_visible(world_center, im->bound_radius + 120.0f)) continue;
         rv_render_mesh_transformed(im, &mtx, -1);
     }
 
@@ -577,7 +579,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         plat_draw_text(350.0f, 26.0f, 1.25f, rv_rgba(120, 255, 160, 255),
                        "FPS: %.1f  TRIS: %u", plat_get_fps(), st->tris_submitted);
         plat_draw_text(350.0f, 42.0f, 1.15f, rv_rgba(210, 230, 255, 255),
-                       "MESH:%u/%u CLIP:%u", st->meshes_visible, st->meshes_tested, st->tris_clipped);
+                       "MESH:%u/%u I:%d", st->meshes_visible, st->meshes_tested, g_inst_model_count);
         plat_draw_text(350.0f, 58.0f, 1.15f, rv_rgba(255, 210, 120, 255),
                        "EE:%.1fM  GS:%u/4096K",
                        (float)g_level_arena.used / (1024.0f * 1024.0f),

@@ -398,7 +398,12 @@ static bool iso_locate_file(const char *rel_path, u32 *out_lba, u32 *out_size) {
 static uint8_t *vfs_read_cdvd(const char *rel_path, rv_arena_t *arena, size_t *out_size) {
     u32 lba = 0, fsize = 0;
     if (!iso_locate_file(rel_path, &lba, &fsize)) {
-        /* Fallback to BIOS sceCdSearchFile */
+        /* If our raw ISO-9660 walker already parsed the PVD, a miss means the file truly
+         * doesn't exist — avoid calling sceCdSearchFile on missing optional .ncp/.r2t files! */
+        if (g_iso_pvd_ok) {
+            return NULL;
+        }
+        /* Fallback to BIOS sceCdSearchFile only if PVD init itself failed */
         char iso_path[256];
         sceCdlFILE fp RV_ALIGN(64);
         memset(&fp, 0, sizeof(fp));
