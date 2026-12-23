@@ -43,11 +43,11 @@ Motor 3D nativo escrito desde cero en **C99** para **PlayStation 2** (`ps2dev` /
 | **Cuadrado / L2** | Frenar / Reversa |
 | **Stick Izquierdo / D-Pad** | Dirección |
 | **Círculo** | Freno de mano / Derrape |
-| **R1** | Cambiar cámara (Persecución / Capó / Alta) |
-| **L1** | Mostrar / ocultar Debug HUD (FPS, RAM, VRAM, Tris, POS) |
-| **Select** | Reposicionar auto sobre la pista (Auto-flip) |
-| **Triángulo** | Reiniciar desde la línea de largada |
-| **Start** | Volver al menú de selección de pista y auto |
+| **Triángulo** | Voltear auto manualmente (Flip en el lugar / recuperar) |
+| **R1** | Cambiar cámara (`CHASE` / `HOOD` / `HIGH`) |
+| **L1 (mantener)** | Vista hacia atrás (`REAR VIEW`) |
+| **Select** | Mostrar / ocultar Debug HUD (FPS, RAM, VRAM, Tris, POS) |
+| **Start** | Volver al menú (pista, auto y modo `ARCADE` / `SIMULATION`) |
 
 ## Documentación Técnica
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Roadmap completo hasta `v1.0`.

@@ -161,7 +161,7 @@ int main(int argc, char **argv) {
         }
 
         rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
-        rv_chase_cam_update(&cam, &car, &ncp, &inst_cols, 0, dt);
+        rv_chase_cam_update(&cam, &car, &ncp, &inst_cols, 0, false, dt);
 
         if (car.grounded_count >= 2) grounded_frames++;
         if (car.speed_mph > max_speed_mph) max_speed_mph = car.speed_mph;
@@ -492,6 +492,67 @@ int main(int argc, char **argv) {
         CHECK(car.surface_material == RV_MAT_DIRT2, "dirt pit surface identified as exact RV_MAT_DIRT2 (19)");
         CHECK(strcmp(rv_material_name(RV_MAT_GRASS), "GRASS") == 0, "material 12 is GRASS (not ICE)");
         CHECK(params.inertia.x > 800.0f && params.inertia.z > 200.0f, "parsed 3x3 BODY.Inertia diagonal from Parameters.txt");
+    }
+
+    /* 12. v0.3.1 Test: Manual Flip Only (stays upside-down until flip_car button pressed!) */
+    {
+        rv_car_reset(&car, inf.start_pos, inf.start_rot);
+        /* Invert the car upside down (roof on road) */
+        car.down  = rv_v3(0.0f, -1.0f, 0.0f);
+        car.right = rv_v3_scale(car.right, -1.0f);
+        for (int f = 0; f < 180; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+        }
+        bool stayed_flipped = (car.down.y < -0.25f);
+        rv_car_input_t flip_in; memset(&flip_in, 0, sizeof(flip_in));
+        flip_in.flip_car = true;
+        rv_car_step(&car, &params, &ncp, &inst_cols, &flip_in, dt);
+        bool manual_flipped = (car.down.y > 0.90f);
+        printf("[MANUAL FLIP] after 3.0s upside-down: stayed=%d (down.y=%.2f), after flip_car=%d\n",
+               stayed_flipped ? 1 : 0, (double)car.down.y, manual_flipped ? 1 : 0);
+        CHECK(stayed_flipped, "upside-down car stays flipped (no auto-flip)");
+        CHECK(manual_flipped, "manual flip_car button flips car cleanly upright in place");
+    }
+
+    /* 13. v0.3.1 Test: Rear-View Camera (L1 look_back) & Arcade vs Simulation Differentiation */
+    {
+        rv_car_state_t c_arc, c_sim;
+        memset(&c_arc, 0, sizeof(c_arc));
+        memset(&c_sim, 0, sizeof(c_sim));
+        c_arc.handling_mode = RV_HANDLING_ARCADE;
+        c_sim.handling_mode = RV_HANDLING_SIMULATION;
+        rv_car_reset(&c_arc, inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_sim, inf.start_pos, inf.start_rot);
+
+        /* Rear-view camera check */
+        rv_chase_cam_t rcam;
+        memset(&rcam, 0, sizeof(rcam));
+        rv_chase_cam_update(&rcam, &c_arc, &ncp, &inst_cols, 0, false, dt);
+        rv_vec3_t fwd_view = rv_v3_norm(rv_v3_sub(rcam.target, rcam.eye));
+        rv_chase_cam_update(&rcam, &c_arc, &ncp, &inst_cols, 0, true, dt);
+        rv_vec3_t rear_view = rv_v3_norm(rv_v3_sub(rcam.target, rcam.eye));
+        float dot_fwd  = rv_v3_dot(fwd_view,  c_arc.fwd);
+        float dot_rear = rv_v3_dot(rear_view, c_arc.fwd);
+        CHECK(dot_fwd > 0.80f && dot_rear < -0.80f, "rear-view camera looks cleanly backward on L1");
+
+        /* Arcade vs Simulation launch + braking + corner roll comparison */
+        float arc_30f = 0.0f, sim_30f = 0.0f;
+        float arc_max_roll = 0.0f, sim_max_roll = 0.0f;
+        for (int f = 0; f < 100; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            if (f >= 5) in.throttle = 1.0f;
+            if (f >= 45 && f < 95) in.steer = 1.0f;
+            rv_car_step(&c_arc, &params, &ncp, &inst_cols, &in, dt);
+            rv_car_step(&c_sim, &params, &ncp, &inst_cols, &in, dt);
+            if (f == 35) { arc_30f = c_arc.speed_mph; sim_30f = c_sim.speed_mph; }
+            if (fabsf(c_arc.roll) > arc_max_roll) arc_max_roll = fabsf(c_arc.roll);
+            if (fabsf(c_sim.roll) > sim_max_roll) sim_max_roll = fabsf(c_sim.roll);
+        }
+        printf("[ARCADE vs SIM] 0.5s launch: ARC=%.1f SIM=%.1f | corner_roll: ARC=%.3f SIM=%.3f | rear_dot=%.2f\n",
+               (double)arc_30f, (double)sim_30f, (double)arc_max_roll, (double)sim_max_roll, (double)dot_rear);
+        CHECK(arc_30f > sim_30f + 1.0f, "Arcade launches snappier than Simulation");
+        CHECK(sim_max_roll > arc_max_roll + 0.02f, "Simulation exhibits noticeably deeper body roll in hard turns");
     }
 
     printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);

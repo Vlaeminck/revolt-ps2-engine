@@ -42,9 +42,12 @@ static int        g_car_count   = 0;
 
 static int  g_sel_track = 0;
 static int  g_sel_car   = 0;
-static int  g_menu_row  = 0; /* 0 = Track, 1 = Car, 2 = Start */
+static rv_handling_mode_t g_handling_mode = RV_HANDLING_ARCADE;
+static int  g_menu_row  = 0; /* 0 = Track, 1 = Car, 2 = Mode (Arcade/Sim), 3 = Start */
 static bool g_show_debug = true;
 static int  g_cam_mode   = 0;
+static bool g_prev_look_back = false;
+static float g_cam_toast_timer = 0.0f;
 
 /* Active race assets */
 static rv_track_inf_t  g_inf;
@@ -311,9 +314,12 @@ static bool load_race_assets(int track_idx, int car_idx) {
 
     /* Initialize car physics & chase camera */
     rv_inst_colliders_t inst_cols = { &g_fin, g_inst_ncps, g_inst_model_count };
+    g_car.handling_mode = g_handling_mode;
     rv_car_reset(&g_car, g_inf.start_pos, g_inf.start_rot);
     memset(&g_cam, 0, sizeof(g_cam));
-    rv_chase_cam_update(&g_cam, &g_car, &g_ncp, &inst_cols, g_cam_mode, 1.0f / 60.0f);
+    g_prev_look_back  = false;
+    g_cam_toast_timer = 0.0f;
+    rv_chase_cam_update(&g_cam, &g_car, &g_ncp, &inst_cols, g_cam_mode, false, 1.0f / 60.0f);
 
     g_lap_num       = 1;
     g_lap_time      = 0.0f;
@@ -341,11 +347,11 @@ static void format_time(float sec, char *out, size_t out_sz) {
 
 static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     if (pad->pressed & RV_BTN_UP) {
-        g_menu_row = (g_menu_row + 2) % 3;
+        g_menu_row = (g_menu_row + 3) % 4;
         ps2_audio_play_beep(520.0f, 0.04f);
     }
     if (pad->pressed & RV_BTN_DOWN) {
-        g_menu_row = (g_menu_row + 1) % 3;
+        g_menu_row = (g_menu_row + 1) % 4;
         ps2_audio_play_beep(520.0f, 0.04f);
     }
     if (pad->pressed & RV_BTN_LEFT) {
@@ -355,6 +361,10 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         } else if (g_menu_row == 1 && g_car_count > 1) {
             g_sel_car = (g_sel_car + g_car_count - 1) % g_car_count;
             ps2_audio_play_beep(660.0f, 0.04f);
+        } else if (g_menu_row == 2) {
+            g_handling_mode = (g_handling_mode == RV_HANDLING_ARCADE)
+                ? RV_HANDLING_SIMULATION : RV_HANDLING_ARCADE;
+            ps2_audio_play_beep(740.0f, 0.04f);
         }
     }
     if (pad->pressed & RV_BTN_RIGHT) {
@@ -364,6 +374,10 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         } else if (g_menu_row == 1 && g_car_count > 1) {
             g_sel_car = (g_sel_car + 1) % g_car_count;
             ps2_audio_play_beep(660.0f, 0.04f);
+        } else if (g_menu_row == 2) {
+            g_handling_mode = (g_handling_mode == RV_HANDLING_ARCADE)
+                ? RV_HANDLING_SIMULATION : RV_HANDLING_ARCADE;
+            ps2_audio_play_beep(740.0f, 0.04f);
         }
     }
     if ((pad->pressed & (RV_BTN_CROSS | RV_BTN_START)) != 0) {
@@ -378,37 +392,47 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     plat_begin_frame(rv_rgba(12, 20, 42, 255));
 
     /* Header banner */
-    plat_draw_rect(32.0f, 24.0f, 576.0f, 76.0f, rv_rgba(22, 38, 76, 230));
-    plat_draw_rect(32.0f, 96.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
-    plat_draw_text(52.0f, 36.0f, 2.5f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE");
-    plat_draw_text(52.0f, 68.0f, 1.15f, rv_rgba(165, 220, 255, 255),
-                   "NATIVE PLAYSTATION 2 CLEAN-ROOM ENGINE - TIME TRIAL");
+    plat_draw_rect(32.0f, 20.0f, 576.0f, 68.0f, rv_rgba(22, 38, 76, 230));
+    plat_draw_rect(32.0f, 84.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
+    plat_draw_text(52.0f, 30.0f, 2.4f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE");
+    plat_draw_text(52.0f, 60.0f, 1.1f, rv_rgba(165, 220, 255, 255),
+                   "NATIVE PS2 6-DOF CLEAN-ROOM ENGINE - TIME TRIAL");
 
-    /* Selection box */
-    plat_draw_rect(48.0f, 124.0f, 544.0f, 168.0f, rv_rgba(0, 0, 0, 175));
+    /* Selection box (4 rows: Track, Car, Handling Mode, Start) */
+    plat_draw_rect(48.0f, 102.0f, 544.0f, 196.0f, rv_rgba(0, 0, 0, 175));
 
     uint32_t c_hi  = rv_rgba(255, 235, 70, 255);
     uint32_t c_dim = rv_rgba(200, 210, 225, 255);
 
-    if (g_menu_row == 0) plat_draw_rect(58.0f, 138.0f, 524.0f, 40.0f, rv_rgba(40, 80, 145, 210));
-    if (g_menu_row == 1) plat_draw_rect(58.0f, 186.0f, 524.0f, 40.0f, rv_rgba(40, 80, 145, 210));
-    if (g_menu_row == 2) plat_draw_rect(58.0f, 236.0f, 524.0f, 42.0f, rv_rgba(45, 130, 65, 220));
+    if (g_menu_row == 0) plat_draw_rect(58.0f, 112.0f, 524.0f, 36.0f, rv_rgba(40, 80, 145, 210));
+    if (g_menu_row == 1) plat_draw_rect(58.0f, 152.0f, 524.0f, 36.0f, rv_rgba(40, 80, 145, 210));
+    if (g_menu_row == 2) plat_draw_rect(58.0f, 192.0f, 524.0f, 48.0f, rv_rgba(40, 80, 145, 210));
+    if (g_menu_row == 3) plat_draw_rect(58.0f, 248.0f, 524.0f, 40.0f, rv_rgba(45, 130, 65, 220));
 
-    plat_draw_text(72.0f, 150.0f, 1.6f, (g_menu_row == 0) ? c_hi : c_dim,
+    plat_draw_text(72.0f, 122.0f, 1.5f, (g_menu_row == 0) ? c_hi : c_dim,
                    "TRACK : < %s >", g_tracks[g_sel_track].display_name);
-    plat_draw_text(72.0f, 198.0f, 1.6f, (g_menu_row == 1) ? c_hi : c_dim,
+    plat_draw_text(72.0f, 162.0f, 1.5f, (g_menu_row == 1) ? c_hi : c_dim,
                    "CAR   : < %s >", g_cars[g_sel_car].display_name);
-    plat_draw_text(196.0f, 248.0f, 2.0f, (g_menu_row == 2) ? c_hi : rv_rgba(140, 255, 160, 255),
+
+    const char *mode_lbl = (g_handling_mode == RV_HANDLING_ARCADE) ? "ARCADE" : "SIMULATION";
+    const char *mode_desc = (g_handling_mode == RV_HANDLING_ARCADE)
+        ? "HIGH GRIP, STABLE JUMPS & SNAPPY RC HANDLING"
+        : "RAW 6-DOF WEIGHT, REAL DRIFT, FULL ROLL & MANUAL FLIP";
+    plat_draw_text(72.0f, 200.0f, 1.5f, (g_menu_row == 2) ? c_hi : c_dim,
+                   "MODE  : < %s >", mode_lbl);
+    plat_draw_text(72.0f, 222.0f, 0.95f, rv_rgba(160, 225, 255, 255), "%s", mode_desc);
+
+    plat_draw_text(196.0f, 258.0f, 1.9f, (g_menu_row == 3) ? c_hi : rv_rgba(140, 255, 160, 255),
                    "START RACE [X]");
 
     /* Controls & status */
-    plat_draw_rect(48.0f, 306.0f, 544.0f, 114.0f, rv_rgba(0, 0, 0, 155));
-    plat_draw_text(64.0f, 316.0f, 1.3f, rv_rgba(255, 200, 90, 255), "DUALSHOCK 2 CONTROLS:");
-    plat_draw_text(64.0f, 336.0f, 1.05f, rv_rgba(220, 225, 235, 255),
+    plat_draw_rect(48.0f, 310.0f, 544.0f, 112.0f, rv_rgba(0, 0, 0, 155));
+    plat_draw_text(64.0f, 320.0f, 1.25f, rv_rgba(255, 200, 90, 255), "DUALSHOCK 2 CONTROLS:");
+    plat_draw_text(64.0f, 340.0f, 1.05f, rv_rgba(220, 225, 235, 255),
                    "X/R2:GAS  SQ/L2:BRAKE/REV  O:DRIFT  STICK/DPAD:STEER");
-    plat_draw_text(64.0f, 356.0f, 1.05f, rv_rgba(220, 225, 235, 255),
-                   "R1:CAM  L1:DEBUG  SEL:FLIP  TRI:RESTART  START:MENU");
-    plat_draw_text(64.0f, 386.0f, 1.15f, rv_rgba(130, 255, 170, 255),
+    plat_draw_text(64.0f, 360.0f, 1.05f, rv_rgba(220, 225, 235, 255),
+                   "TRI:FLIP  R1:CAMERA  L1:REAR VIEW  SEL:DEBUG  START:MENU");
+    plat_draw_text(64.0f, 388.0f, 1.15f, rv_rgba(130, 255, 170, 255),
                    "PAD:%s AUDIO:%s FPS:%.1f | %.22s",
                    pad->connected ? (pad->analog ? "DS2" : "DIG") : "NONE",
                    ps2_audio_is_ready() ? "SPU2" : "OFF",
@@ -424,20 +448,27 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         *state = STATE_MENU;
         return;
     }
-    if (pad->pressed & RV_BTN_L1) {
+    if (pad->pressed & RV_BTN_SELECT) {
         g_show_debug = !g_show_debug;
     }
     if (pad->pressed & RV_BTN_R1) {
         g_cam_mode = (g_cam_mode + 1) % 3;
-    }
-    if (pad->pressed & RV_BTN_TRIANGLE) {
-        rv_car_reset(&g_car, g_inf.start_pos, g_inf.start_rot);
-        g_lap_time   = 0.0f;
-        g_left_start = false;
-        ps2_audio_play_beep(660.0f, 0.08f);
+        g_cam_toast_timer = 1.6f;
+        ps2_audio_play_beep(700.0f, 0.04f);
     }
 
+    bool look_back = (pad->buttons & RV_BTN_L1) != 0;
+    if (g_prev_look_back && !look_back) {
+        /* Snap cleanly back forward on L1 release instead of sweeping through car */
+        g_cam.initialized = false;
+    }
+    g_prev_look_back = look_back;
+
     float dt = plat_get_dt();
+    if (g_cam_toast_timer > 0.0f) {
+        g_cam_toast_timer -= dt;
+        if (g_cam_toast_timer < 0.0f) g_cam_toast_timer = 0.0f;
+    }
 
     /* Map DualShock 2 -> RC car input */
     rv_car_input_t in;
@@ -445,17 +476,20 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     if (pad->buttons & (RV_BTN_CROSS | RV_BTN_R2))  in.throttle = 1.0f;
     if (pad->buttons & (RV_BTN_SQUARE | RV_BTN_L2)) in.brake    = 1.0f;
     if (pad->buttons & RV_BTN_CIRCLE)               in.handbrake = true;
-    if (pad->pressed & RV_BTN_SELECT)               in.reset_car = true;
+    if (pad->pressed & RV_BTN_TRIANGLE) {
+        in.flip_car = true;
+        ps2_audio_play_beep(620.0f, 0.06f);
+    }
 
     float steer = pad->lx;
     if (pad->buttons & RV_BTN_LEFT)  steer = -1.0f;
     if (pad->buttons & RV_BTN_RIGHT) steer =  1.0f;
     in.steer = RV_CLAMP(steer, -1.0f, 1.0f);
 
-    /* Step fixed-dt RC physics (world + instance .ncp colliders) & anti-wall chase camera */
+    /* Step fixed-dt 6-DOF RC physics (world + instance .ncp colliders) & chase/rear-view camera */
     rv_inst_colliders_t inst_cols = { &g_fin, g_inst_ncps, g_inst_model_count };
     rv_car_step(&g_car, &g_car_params, &g_ncp, &inst_cols, &in, dt);
-    rv_chase_cam_update(&g_cam, &g_car, &g_ncp, &inst_cols, g_cam_mode, dt);
+    rv_chase_cam_update(&g_cam, &g_car, &g_ncp, &inst_cols, g_cam_mode, look_back, dt);
 
     /* Audio engine & crash trigger */
     if (g_car.collision_impulse > 160.0f) {
@@ -555,13 +589,29 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     format_time(g_best_lap_time, best_t, sizeof(best_t));
 
     /* Top-left race timing (PS2 TV safe-area inset: x>=28, y>=20) */
-    plat_draw_rect(28.0f, 20.0f, 268.0f, 64.0f, rv_rgba(0, 0, 0, 160));
+    plat_draw_rect(28.0f, 20.0f, 274.0f, 64.0f, rv_rgba(0, 0, 0, 160));
     plat_draw_text(36.0f, 26.0f, 1.4f, rv_rgba(255, 220, 45, 255),
                    "LAP %d  TIME %s", g_lap_num, cur_t);
     plat_draw_text(36.0f, 44.0f, 1.3f, rv_rgba(140, 255, 175, 255),
                    "BEST %s ZN %02d/%02d", best_t, g_cur_zone, g_taz.max_id);
-    plat_draw_text(36.0f, 62.0f, 1.15f, rv_rgba(190, 215, 255, 255),
-                   "%.18s - %.12s", g_inf.name, g_car_params.name);
+    plat_draw_text(36.0f, 62.0f, 1.1f, rv_rgba(190, 215, 255, 255),
+                   "%.14s-%.10s [%s]", g_inf.name, g_car_params.name,
+                   (g_handling_mode == RV_HANDLING_ARCADE) ? "ARC" : "SIM");
+
+    /* Rear-view indicator (L1 held), camera switch toast (R1), and manual flip prompt (Triangle) */
+    if (look_back) {
+        plat_draw_rect(248.0f, 100.0f, 144.0f, 24.0f, rv_rgba(0, 0, 0, 185));
+        plat_draw_text(262.0f, 106.0f, 1.3f, rv_rgba(255, 210, 60, 255), "REAR VIEW");
+    } else if (g_cam_toast_timer > 0.0f) {
+        static const char *CAM_NAMES[3] = { "CAM: CHASE", "CAM: HOOD", "CAM: HIGH" };
+        plat_draw_rect(244.0f, 100.0f, 152.0f, 24.0f, rv_rgba(0, 0, 0, 185));
+        plat_draw_text(258.0f, 106.0f, 1.3f, rv_rgba(140, 235, 255, 255), "%s", CAM_NAMES[g_cam_mode]);
+    }
+    if (g_car.down.y < -0.25f) {
+        plat_draw_rect(144.0f, 178.0f, 352.0f, 36.0f, rv_rgba(120, 20, 20, 210));
+        plat_draw_text(160.0f, 189.0f, 1.45f, rv_rgba(255, 240, 90, 255),
+                       "FLIPPED! PRESS [TRIANGLE]");
+    }
 
     /* Bottom-right digital speedometer & bar (PS2 TV safe-area inset) */
     plat_draw_rect(422.0f, 354.0f, 190.0f, 68.0f, rv_rgba(0, 0, 0, 170));

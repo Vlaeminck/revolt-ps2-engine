@@ -10,12 +10,18 @@ typedef struct {
     int             ncp_count;
 } rv_inst_colliders_t;
 
+typedef enum {
+    RV_HANDLING_ARCADE     = 0,
+    RV_HANDLING_SIMULATION = 1
+} rv_handling_mode_t;
+
 typedef struct {
     float throttle;    /* [0.0f .. 1.0f] */
     float brake;       /* [0.0f .. 1.0f] (brakes then reverses) */
     float steer;       /* [-1.0f left .. +1.0f right] */
     bool  handbrake;
-    bool  reset_car;
+    bool  flip_car;    /* Manual flip upright in place (or recover to safe_pos) */
+    bool  reset_car;   /* Hard reset to safe_pos */
 } rv_car_input_t;
 
 typedef struct {
@@ -51,7 +57,7 @@ typedef struct {
     rv_vec3_t safe_pos;
     float     safe_yaw;
     float     air_timer;
-    float     upside_down_timer; /* auto-flip timer when resting on roof */
+    rv_handling_mode_t handling_mode;
 } rv_car_state_t;
 
 typedef struct {
@@ -76,12 +82,13 @@ void rv_car_build_wheel_matrix(const rv_car_state_t *car,
                                int wheel_idx,
                                rv_mat4_t *out);
 
-/* Smooth third-person chase camera with anti-wall pullback & subtle pipe bank */
+/* Smooth third-person chase camera with anti-wall pullback, subtle pipe bank & rear-view */
 void rv_chase_cam_update(rv_chase_cam_t *cam,
                          const rv_car_state_t *car,
                          const rv_ncp_t *ncp,
                          const rv_inst_colliders_t *inst_cols,
                          int mode,
+                         bool look_back,
                          float dt);
 
 const char *rv_material_name(uint32_t mat);

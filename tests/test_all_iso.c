@@ -454,7 +454,7 @@ int main(int argc, char **argv) {
             if (f >= 20 && f < 420) in.throttle = 1.0f;
             if (f >= 240 && f < 320) in.steer = 0.35f;
             rv_car_step(&car, &cp, &ncp, &inst_cols, &in, 1.0f / 60.0f);
-            rv_chase_cam_update(&cam, &car, &ncp, &inst_cols, 0, 1.0f / 60.0f);
+            rv_chase_cam_update(&cam, &car, &ncp, &inst_cols, 0, false, 1.0f / 60.0f);
             if (car.grounded_count >= 2) grounded++;
             if (car.speed_mph > max_mph) max_mph = car.speed_mph;
             if (!isfinite(car.pos.x) || !isfinite(car.pos.y) || !isfinite(car.pos.z)) finite_ok = false;

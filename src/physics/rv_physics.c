@@ -105,6 +105,7 @@ static void sync_euler_readouts(rv_car_state_t *car) {
 }
 
 void rv_car_reset(rv_car_state_t *car, rv_vec3_t start_pos, float start_rot_turns) {
+    rv_handling_mode_t prev_mode = car->handling_mode;
     memset(car, 0, sizeof(*car));
     float yaw = start_rot_turns * RV_TWO_PI;
     float sy  = sinf(yaw);
@@ -117,6 +118,7 @@ void rv_car_reset(rv_car_state_t *car, rv_vec3_t start_pos, float start_rot_turn
     car->ground_normal = rv_v3(0.0f, -1.0f, 0.0f);
     car->safe_pos      = car->pos;
     car->safe_yaw      = yaw;
+    car->handling_mode = prev_mode;
     sync_euler_readouts(car);
 }
 
@@ -365,7 +367,9 @@ static void resolve_rigid_contact(rv_car_state_t *car,
         if (imp > car->collision_impulse) {
             car->collision_impulse = imp;
         }
-        float restitution = RV_CLAMP(0.16f + hardness * 0.12f, 0.12f, 0.42f);
+        bool is_sim = (car->handling_mode == RV_HANDLING_SIMULATION);
+        float base_rest = is_sim ? 0.24f : 0.14f;
+        float restitution = RV_CLAMP(base_rest + hardness * 0.14f, 0.10f, 0.48f);
         rv_vec3_t r_x_n = rv_v3_cross(r, n);
         rv_vec3_t ang_term = rv_v3_cross(apply_inv_inertia_world(car, inv_I, r_x_n), r);
         float denom = inv_mass + rv_v3_dot(ang_term, n);
@@ -373,7 +377,8 @@ static void resolve_rigid_contact(rv_car_state_t *car,
 
         car->vel = rv_v3_mad(car->vel, n, j * inv_mass);
         /* Controlled angular deflection lets the nose glance off pipe walls & fences smoothly */
-        rv_vec3_t dw = apply_inv_inertia_world(car, inv_I, rv_v3_scale(r_x_n, j * 0.55f));
+        float ang_scale = is_sim ? 0.72f : 0.48f;
+        rv_vec3_t dw = apply_inv_inertia_world(car, inv_I, rv_v3_scale(r_x_n, j * ang_scale));
         car->ang_vel = rv_v3_add(car->ang_vel, dw);
 
         /* Low wall sliding friction (0.04) lets cars glide smoothly around curved pipe walls & fences;
@@ -543,6 +548,15 @@ static void car_substep_6dof(rv_car_state_t *car,
                              const rv_inst_colliders_t *inst_cols,
                              const rv_car_input_t *in,
                              float dt) {
+    /* Handling profile multipliers: ARCADE (snappy, planted, forgiving) vs SIMULATION (raw, weighty, lively) */
+    bool is_sim = (car->handling_mode == RV_HANDLING_SIMULATION);
+    float mode_accel_mul   = is_sim ? 0.94f : 1.08f;
+    float mode_brake_mul   = is_sim ? 0.88f : 1.12f;
+    float mode_lat_mul     = is_sim ? 0.80f : 1.14f;
+    float mode_arb_mul     = is_sim ? 0.35f : 1.65f;
+    float mode_roll_lever  = is_sim ? 0.62f : 0.20f; /* fraction of vertical lever on tire forces */
+    float mode_yaw_damp    = is_sim ? 2.8f  : 4.4f;
+
     /* Per-car authentic rigid-body parameters from parameters.txt */
     float mass          = RV_CLAMP(params->mass, 0.70f, 4.50f);
     float inv_mass      = 1.0f / mass;
@@ -699,15 +713,15 @@ static void car_substep_6dof(rv_car_state_t *car,
         car->wheel_prev_comp[w] = car->wheel_comp[w];
     }
 
-    /* Virtual RC anti-roll bar (sway bar) between L/R pairs keeps flat turns planted while preserving bump/pipe roll */
+    /* Virtual RC anti-roll bar (stronger in Arcade for planted turns; softer in Simulation for real body roll!) */
     if (w_hit[0] && w_hit[1]) {
         float diff_f = car->wheel_comp[0] - car->wheel_comp[1];
-        float f_arb  = diff_f * (eq_wheel_load * 0.08f);
+        float f_arb  = diff_f * (eq_wheel_load * 0.08f * mode_arb_mul);
         torque_acc   = rv_v3_mad(torque_acc, car->fwd, f_arb * 18.0f);
     }
     if (w_hit[2] && w_hit[3]) {
         float diff_r = car->wheel_comp[2] - car->wheel_comp[3];
-        float f_arb  = diff_r * (eq_wheel_load * 0.08f);
+        float f_arb  = diff_r * (eq_wheel_load * 0.08f * mode_arb_mul);
         torque_acc   = rv_v3_mad(torque_acc, car->fwd, f_arb * 18.0f);
     }
 
@@ -723,7 +737,7 @@ static void car_substep_6dof(rv_car_state_t *car,
         /* Powered drive scaling: authentic RC 0->top launch (~1.1-1.5s) with clear Mass differentiation */
         float mass_accel_mul = 1.36f / (0.56f + 0.50f * mass);
         float eng_rate_mul   = RV_CLAMP(0.84f + params->engine_rate * 0.032f, 0.85f, 1.32f);
-        float total_drive_accel = (1020.0f + acc_stat * 285.0f) * mass_accel_mul * eng_rate_mul;
+        float total_drive_accel = (1020.0f + acc_stat * 285.0f) * mass_accel_mul * eng_rate_mul * mode_accel_mul;
         float inv_powered = (powered_total > 0) ? (1.0f / (float)powered_total) : 0.25f;
 
         /* Ensure 2WD cars don't stall on sharp ramp creases when 1 powered wheel briefly unloads */
@@ -784,8 +798,8 @@ static void car_substep_6dof(rv_car_state_t *car,
 
             if (in->brake > 0.01f) {
                 if (v_lon > 35.0f) {
-                    /* All 4 wheels brake! Scaled by friction, inverse mass, and load transfer */
-                    float brake_a = (460.0f + 225.0f * grip_norm) * (1.26f / (0.66f + 0.35f * mass));
+                    /* All 4 wheels brake! Scaled by friction, inverse mass, load transfer & handling mode */
+                    float brake_a = (460.0f + 225.0f * grip_norm) * (1.26f / (0.66f + 0.35f * mass)) * mode_brake_mul;
                     float f_brk = in->brake * mass * brake_a * grip_mul * load_grip;
                     /* Clamp so braking cannot reverse sign in a single substep */
                     float max_stop = (v_lon * mass * 0.25f) / dt;
@@ -805,30 +819,30 @@ static void car_substep_6dof(rv_car_state_t *car,
             float roll_drag = (0.11f + 0.07f * speed_ratio * speed_ratio) * drag_mul;
             f_lon -= v_lon * mass * roll_drag;
 
-            /* 2. Lateral Tire Force (Cornering Grip & Handbrake Drift) */
+            /* 2. Lateral Tire Force (Cornering Grip & Handbrake Drift; Simulation slides more naturally!) */
             bool rear_drift = (in->handbrake && !wp->is_turnable);
-            float lat_k = rear_drift ? (0.85f * drift_norm) : (2.75f * grip_norm);
+            float lat_k = (rear_drift ? (0.85f * drift_norm) : (2.75f * grip_norm)) * mode_lat_mul;
             float f_lat = -v_lat * mass * lat_k * grip_mul * load_grip;
             /* Friction circle cap prevents unrealistic lateral impulses on sudden spikes */
-            float max_lat_f = mass * 1150.0f * grip_norm * grip_mul * load_grip;
+            float max_lat_f = mass * (is_sim ? 960.0f : 1260.0f) * grip_norm * grip_mul * load_grip;
             f_lat = RV_CLAMP(f_lat, -max_lat_f, max_lat_f);
 
             rv_vec3_t f_tire = rv_v3_add(rv_v3_scale(w_fwd, f_lon), rv_v3_scale(w_right, f_lat));
             force_acc = rv_v3_add(force_acc, f_tire);
 
-            /* Apply tire torque using a realistic roll-center height (0.32x vertical lever) so flat
-             * high-grip asphalt corners lean authentically without flipping, while yaw steering is 100% crisp! */
-            rv_vec3_t r_tire = rv_v3_sub(w_r_rel[w], rv_v3_scale(car->down, rv_v3_dot(w_r_rel[w], car->down) * 0.68f));
+            /* Apply tire torque using mode-dependent roll-center lever (Arcade stays flatter; Sim leans/rolls!) */
+            float vert_remove = 1.0f - mode_roll_lever;
+            rv_vec3_t r_tire = rv_v3_sub(w_r_rel[w], rv_v3_scale(car->down, rv_v3_dot(w_r_rel[w], car->down) * vert_remove));
             torque_acc = rv_v3_add(torque_acc, rv_v3_cross(r_tire, f_tire));
         }
 
-        /* Ground angular stabilization: subtle yaw damping prevents spinout wobble on D-Pad */
+        /* Ground angular stabilization: Arcade adds firmer yaw stability; Simulation leaves raw oversteer */
         float w_pitch = rv_v3_dot(car->ang_vel, car->right);
         float w_yaw   = rv_v3_dot(car->ang_vel, car->down);
         float w_roll  = rv_v3_dot(car->ang_vel, car->fwd);
-        torque_acc = rv_v3_mad(torque_acc, car->right, -w_pitch * ix * 1.8f);
-        torque_acc = rv_v3_mad(torque_acc, car->down,  -w_yaw   * iy * 3.8f);
-        torque_acc = rv_v3_mad(torque_acc, car->fwd,   -w_roll  * iz * 2.2f);
+        torque_acc = rv_v3_mad(torque_acc, car->right, -w_pitch * ix * (is_sim ? 1.3f : 2.1f));
+        torque_acc = rv_v3_mad(torque_acc, car->down,  -w_yaw   * iy * mode_yaw_damp);
+        torque_acc = rv_v3_mad(torque_acc, car->fwd,   -w_roll  * iz * (is_sim ? 1.5f : 2.6f));
 
         /* Record safe reset checkpoint when solidly upright & grounded */
         if (grounded >= 3 && car->down.y > 0.55f &&
@@ -837,14 +851,20 @@ static void car_substep_6dof(rv_car_state_t *car,
             car->safe_yaw = atan2f(car->fwd.x, car->fwd.z);
         }
     } else {
-        /* Airborne: apply BODY.ResMod angular air damping + subtle mid-air control */
+        /* Airborne: apply BODY.ResMod angular damping (+ gentle mid-air upright assist in Arcade only!) */
         car->air_timer += dt;
-        float air_ang_damp = RV_CLAMP(res_mod * 0.085f, 1.2f, 4.5f);
+        float air_ang_damp = RV_CLAMP(res_mod * (is_sim ? 0.065f : 0.105f), 1.0f, 5.0f);
         torque_acc = rv_v3_mad(torque_acc, car->ang_vel, -air_ang_damp * ((ix + iy + iz) * 0.333f));
 
-        /* Subtle RC mid-air gyro steering & nose attitude correction */
+        if (!is_sim && car->down.y > -0.30f) {
+            /* Arcade mode: gentle mid-air roll leveling so big ramp jumps land cleanly on all 4 wheels */
+            rv_vec3_t level_corr = rv_v3_cross(car->down, rv_v3(0.0f, 1.0f, 0.0f));
+            torque_acc = rv_v3_mad(torque_acc, level_corr, iz * 4.5f);
+        }
+
+        /* Subtle RC mid-air gyro steering */
         if (fabsf(in->steer) > 0.05f) {
-            torque_acc = rv_v3_mad(torque_acc, car->down, in->steer * iy * 2.2f);
+            torque_acc = rv_v3_mad(torque_acc, car->down, in->steer * iy * (is_sim ? 1.5f : 2.6f));
         }
         car->ground_normal = rv_v3_norm(rv_v3_lerp(car->ground_normal, rv_v3(0.0f, -1.0f, 0.0f), 2.5f * dt));
     }
@@ -884,20 +904,8 @@ static void car_substep_6dof(rv_car_state_t *car,
     /* Resolve 8-point rigid-body chassis hull collisions (bumpers + roof + curved pipe walls!) */
     resolve_8pt_chassis_hull(car, params, ncp, inst_cols, inv_mass, inv_I);
 
-    /* Auto-flip recovery if resting upside down > 2.2s, or fell out of world */
-    if (car->down.y < -0.25f && rv_v3_len(car->vel) < 160.0f) {
-        car->upside_down_timer += dt;
-        if (car->upside_down_timer > 2.2f) {
-            float cur_yaw = atan2f(car->fwd.x, car->fwd.z);
-            rv_vec3_t flip_pos = rv_v3(car->pos.x, car->pos.y - 24.0f, car->pos.z);
-            rv_car_reset(car, flip_pos, cur_yaw / RV_TWO_PI);
-            return;
-        }
-    } else {
-        car->upside_down_timer = 0.0f;
-    }
-
-    if (car->air_timer > 4.0f || car->pos.y > car->safe_pos.y + 1800.0f) {
+    /* Manual flip only! Only auto-recover if the car actually fell far below the track world */
+    if (car->pos.y > car->safe_pos.y + 1800.0f) {
         rv_car_reset(car, car->safe_pos, car->safe_yaw / RV_TWO_PI);
         return;
     }
@@ -926,6 +934,19 @@ void rv_car_step(rv_car_state_t *car,
 
     if (in->reset_car) {
         rv_car_reset(car, car->safe_pos, car->safe_yaw / RV_TWO_PI);
+        return;
+    }
+
+    if (in->flip_car) {
+        /* Manual Flip: if upside-down or rolled on side, flip cleanly upright IN PLACE!
+         * If already upright (e.g. wedged in a corner), recover cleanly onto last safe_pos. */
+        if (car->down.y < 0.45f) {
+            float cur_yaw = atan2f(car->fwd.x, car->fwd.z);
+            rv_vec3_t flip_pos = rv_v3(car->pos.x, car->pos.y - 26.0f, car->pos.z);
+            rv_car_reset(car, flip_pos, cur_yaw / RV_TWO_PI);
+        } else {
+            rv_car_reset(car, car->safe_pos, car->safe_yaw / RV_TWO_PI);
+        }
         return;
     }
 
@@ -992,6 +1013,7 @@ void rv_chase_cam_update(rv_chase_cam_t *cam,
                          const rv_ncp_t *ncp,
                          const rv_inst_colliders_t *inst_cols,
                          int mode,
+                         bool look_back,
                          float dt) {
     (void)inst_cols;
     /* Horizontal heading basis for comfortable horizon-stable Re-Volt PC chase camera */
@@ -1005,7 +1027,16 @@ void rv_chase_cam_update(rv_chase_cam_t *cam,
     rv_vec3_t desired_eye;
     rv_vec3_t desired_tgt;
 
-    if (mode == 1) {
+    if (look_back) {
+        /* Rear-view camera (L1 held): look cleanly backward over the roof/tail */
+        if (mode == 1) {
+            desired_eye = rv_v3(car->pos.x - flat_fwd.x * 20.0f, car->pos.y - 28.0f, car->pos.z - flat_fwd.z * 20.0f);
+            desired_tgt = rv_v3(car->pos.x - flat_fwd.x * 280.0f, car->pos.y - 16.0f, car->pos.z - flat_fwd.z * 280.0f);
+        } else {
+            desired_eye = rv_v3(car->pos.x + flat_fwd.x * 165.0f, car->pos.y - 68.0f, car->pos.z + flat_fwd.z * 165.0f);
+            desired_tgt = rv_v3(car->pos.x - flat_fwd.x * 95.0f,  car->pos.y - 16.0f, car->pos.z - flat_fwd.z * 95.0f);
+        }
+    } else if (mode == 1) {
         desired_eye = rv_v3_add(car->pos, rv_v3_add(rv_v3_scale(car->fwd, 16.0f), rv_v3_scale(car->down, -26.0f)));
         desired_tgt = rv_v3_add(car->pos, rv_v3_add(rv_v3_scale(car->fwd, 260.0f), rv_v3_scale(car->down, -14.0f)));
     } else if (mode == 2) {
@@ -1022,7 +1053,7 @@ void rv_chase_cam_update(rv_chase_cam_t *cam,
                                                    0.15f));
 
     /* Anti-wall camera pullback: keep chase cam inside walls/fences/pipes */
-    if (mode != 1 && ncp) {
+    if ((mode != 1 || look_back) && ncp) {
         rv_vec3_t pivot = rv_v3(car->pos.x, car->pos.y - 28.0f, car->pos.z);
         for (int step = 1; step <= 4; ++step) {
             float frac = (float)step * 0.25f;
@@ -1035,14 +1066,15 @@ void rv_chase_cam_update(rv_chase_cam_t *cam,
         }
     }
 
-    if (!cam->initialized) {
+    if (!cam->initialized || look_back) {
+        /* Instant snap when holding rear-view (L1) so look-back feels razor sharp! */
         cam->eye          = desired_eye;
         cam->target       = desired_tgt;
         cam->up_down_hint = desired_down;
         cam->initialized  = true;
     } else {
-        float k_eye = RV_CLAMP(8.5f * dt, 0.0f, 1.0f);
-        float k_tgt = RV_CLAMP(15.0f * dt, 0.0f, 1.0f);
+        float k_eye = RV_CLAMP(9.0f * dt, 0.0f, 1.0f);
+        float k_tgt = RV_CLAMP(16.0f * dt, 0.0f, 1.0f);
         cam->eye          = rv_v3_lerp(cam->eye, desired_eye, k_eye);
         cam->target       = rv_v3_lerp(cam->target, desired_tgt, k_tgt);
         cam->up_down_hint = rv_v3_norm(rv_v3_lerp(cam->up_down_hint, desired_down, RV_CLAMP(6.0f * dt, 0.0f, 1.0f)));
