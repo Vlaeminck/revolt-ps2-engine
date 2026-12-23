@@ -507,6 +507,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     rv_camera_t rcam;
     rcam.eye       = g_cam.eye;
     rcam.target    = g_cam.target;
+    rcam.down_hint = g_cam.up_down_hint;
     rcam.fov_y_deg = 62.0f;
     rcam.z_near    = 14.0f;
     rcam.z_far     = RV_CLAMP(g_inf.far_clip, 6000.0f, 24000.0f);

@@ -81,8 +81,9 @@ void rv_render_begin(const rv_camera_t *cam) {
     g_proj_y = g_half_h / tan_hy;
     g_proj_x = g_half_w / tan_hx;
 
-    /* Re-Volt world has +Y downwards */
-    rv_mat4_look_at_rv(&g_view, cam->eye, cam->target, rv_v3(0.0f, 1.0f, 0.0f));
+    /* Re-Volt world has +Y downwards; honor optional camera bank hint */
+    rv_vec3_t dh = (rv_v3_len_sq(cam->down_hint) > 1e-4f) ? cam->down_hint : rv_v3(0.0f, 1.0f, 0.0f);
+    rv_mat4_look_at_rv(&g_view, cam->eye, cam->target, dh);
 }
 
 static bool sphere_in_frustum(rv_vec3_t center_world, float radius) {

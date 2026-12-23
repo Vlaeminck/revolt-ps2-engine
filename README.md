@@ -6,10 +6,10 @@ Motor 3D nativo escrito desde cero en **C99** para **PlayStation 2** (`ps2dev` /
 - **100% Clean-Room / Open Source (MIT):** Todo el motor, los parsers (`.w`, `.prm`, `.ncp`, `.fin`, `.taz`, `parameters.txt`, `.inf`, `.bmp`/`.r2t`), el renderer 3D `gsKit` (`STQ` perspective-correct + clipper 5-planos + 24-bit Z-buffer + `PSMT8` CSM1 CLUT + skybox 6 caras) y la física RC están escritos desde cero.
 - **Sin assets ni código con copyright:** Este repositorio contiene únicamente código fuente del motor, tests y herramientas de empaquetado. Para generar el `.ISO`, `tools/pack_iso.py` toma los archivos de datos de una copia legítima de Re-Volt (PC) provista localmente por el usuario (vía `ASSETS_DIR`).
 
-## Estado Actual (`v0.2` — Sprint 1 Completado)
+## Estado Actual (`v0.3` — Física 6-DOF + Sprint 1 Completado)
 - Arranque nativo ISO-9660 (`SYSTEM.CNF` → `SLHB_000.01;1`) compatible con **OPL** (sin `SifIopReset`) y **Play! 0.72** (lector raw-sector ISO-9660 con fallback RPC).
-- Gráficos 640×448 NTSC a **60.0 FPS** (`PSMCT16S` + `PSMZ24` + `PSMT8` cuantizado Median-Cut con color-key Alpha Test), dentro del presupuesto estricto de **4 MB GS VRAM** (`~3.0 MB` usados) y **32 MB EE RAM** (`~3.1–5.8 MB` por pista).
-- Física RC con suspensión de 4 ruedas, **colisiones `.ncp` sólidas en mundo y en instancias `.fin`** (rampas, autos estacionados, barreras) en espacio local `R^T`, casco de chasis de 5 puntos, inclinación `pitch`/`roll` real en pendientes y cámara persecución anti-pared.
+- Gráficos 640×448 NTSC a **60.0 FPS** (`PSMCT16S` + `PSMZ24` + `PSMT8` cuantizado Median-Cut con color-key Alpha Test), dentro del presupuesto estricto de **4 MB GS VRAM** (`~3.0 MB` usados) y **32 MB EE RAM** (`~3.2–5.8 MB` por pista).
+- **Motor de física rígida 6-DOF a 240 Hz (4 sub-steps/frame):** matriz ortonormal 3×3 sin *gimbal lock*, `BODY.Inertia`/`CoM`/`ResMod`, 4 raycasts independientes en el eje local `car->down` con resortes `SPRING { Stiffness, Damping }`, gravedad pura (`2200 u/s²`), peralte completo en el tubo curvo (`67°`), casco rígido de 8 puntos (mundo `.ncp` + instancias `.fin`), tabla completa de 27 materiales (`0..26`) y diferenciación real por auto desde `parameters.txt`.
 - Modo Contrarreloj con checkpoints `.taz`, audio SPU2 vía `audsrv` y controles DualShock 2 analógicos/digitales.
 
 ## Cómo compilar y generar tu `.ISO` para OPL / Emuladores

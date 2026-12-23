@@ -7,6 +7,7 @@
 typedef struct {
     rv_vec3_t eye;
     rv_vec3_t target;
+    rv_vec3_t down_hint; /* (0,1,0) for level horizon; slight bank hint in curved pipes */
     float     fov_y_deg;
     float     z_near;
     float     z_far;

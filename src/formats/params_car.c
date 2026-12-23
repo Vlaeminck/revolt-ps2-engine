@@ -125,9 +125,17 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
     out->engine_rate   = 4.5f;
     out->downforce_mod = 2.0f;
     out->mass          = 1.2f;
+    out->inertia.x     = 1200.0f;
+    out->inertia.y     = 1400.0f;
+    out->inertia.z     = 400.0f;
+    out->hardness      = 0.0f;
+    out->ang_res       = 0.001f;
+    out->res_mod       = 25.0f;
     for (int i = 0; i < 4; ++i) {
-        out->spring_stiffness[i] = 500.0f;
-        out->spring_damping[i]   = 10.0f;
+        out->spring_length[i]      = 12.0f;
+        out->spring_stiffness[i]   = 500.0f;
+        out->spring_damping[i]     = 10.0f;
+        out->spring_restitution[i] = -0.85f;
     }
 
     rv_tok_t tok = { text, text + size };
@@ -173,8 +181,20 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                 while (next_token(&tok, val, sizeof(val))) {
                     if (val[0] == '}') break;
                     if (rv_strcasecmp(val, "Mass") == 0) out->mass = next_float(&tok);
+                    else if (rv_strcasecmp(val, "Inertia") == 0) {
+                        /* 3x3 inertia tensor (9 floats); extract diagonal (Ix, Iy, Iz) */
+                        float m00 = next_float(&tok); (void)next_float(&tok); (void)next_float(&tok);
+                        (void)next_float(&tok); float m11 = next_float(&tok); (void)next_float(&tok);
+                        (void)next_float(&tok); (void)next_float(&tok); float m22 = next_float(&tok);
+                        if (m00 > 10.0f) out->inertia.x = m00;
+                        if (m11 > 10.0f) out->inertia.y = m11;
+                        if (m22 > 10.0f) out->inertia.z = m22;
+                    }
+                    else if (rv_strcasecmp(val, "Hardness") == 0) out->hardness = next_float(&tok);
                     else if (rv_strcasecmp(val, "Grip") == 0) out->body_grip = next_float(&tok);
                     else if (rv_strcasecmp(val, "Resistance") == 0) out->resistance = next_float(&tok);
+                    else if (rv_strcasecmp(val, "AngRes") == 0) out->ang_res = next_float(&tok);
+                    else if (rv_strcasecmp(val, "ResMod") == 0) out->res_mod = next_float(&tok);
                 }
             }
         } else if (rv_strcasecmp(key, "WHEEL") == 0) {
@@ -209,8 +229,10 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                 if (sidx >= 0 && sidx < 4) {
                     while (next_token(&tok, val, sizeof(val))) {
                         if (val[0] == '}') break;
-                        if (rv_strcasecmp(val, "Stiffness") == 0) out->spring_stiffness[sidx] = next_float(&tok);
+                        if (rv_strcasecmp(val, "Length") == 0) out->spring_length[sidx] = next_float(&tok);
+                        else if (rv_strcasecmp(val, "Stiffness") == 0) out->spring_stiffness[sidx] = next_float(&tok);
                         else if (rv_strcasecmp(val, "Damping") == 0) out->spring_damping[sidx] = next_float(&tok);
+                        else if (rv_strcasecmp(val, "Restitution") == 0) out->spring_restitution[sidx] = next_float(&tok);
                     }
                 } else {
                     skip_block(&tok);

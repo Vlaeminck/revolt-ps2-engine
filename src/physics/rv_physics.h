@@ -19,31 +19,45 @@ typedef struct {
 } rv_car_input_t;
 
 typedef struct {
+    /* 6-DOF rigid-body state (Re-Volt convention: +X right, +Y down, +Z forward) */
     rv_vec3_t pos;
     rv_vec3_t vel;
+    rv_vec3_t right;             /* Orthonormal 3x3 orientation basis column 0 (+X local) */
+    rv_vec3_t down;              /* Orthonormal 3x3 orientation basis column 1 (+Y local) */
+    rv_vec3_t fwd;               /* Orthonormal 3x3 orientation basis column 2 (+Z local) */
+    rv_vec3_t ang_vel;           /* 3D angular velocity (rad/s) in world space */
+
+    /* Derived Euler readouts (kept updated for HUD, camera, and regression tests) */
     float     yaw;               /* radians; 0 = +Z forward */
-    float     pitch;             /* radians; nose up/down */
-    float     roll;              /* radians; terrain tilt + body roll in turns */
+    float     pitch;             /* radians; >0 = nose up */
+    float     roll;              /* radians; >0 = right side down */
     float     ang_vel_y;
+
+    /* Per-wheel independent spring-damper state */
     float     steer_angle;       /* front wheel steer radians */
     float     wheel_spin;        /* cumulative wheel roll radians */
-    float     wheel_comp[4];     /* suspension compression [0..max_pos] */
+    float     wheel_comp[4];     /* current suspension compression [0..travel] */
+    float     wheel_prev_comp[4];/* previous substep compression for damper */
+    float     wheel_load[4];     /* current normal force F_susp on each wheel */
     bool      wheel_grounded[4];
     int       grounded_count;
+
     uint32_t  surface_material;
-    float     speed_units;       /* signed forward speed in Re-Volt units/s */
+    float     speed_units;       /* signed forward speed along car->fwd (units/s) */
     float     speed_mph;
     float     engine_rpm_norm;   /* [0.0f .. 1.0f] for audio & HUD */
-    float     collision_impulse; /* peak collision hit this step for SFX */
-    rv_vec3_t ground_normal;     /* smoothed surface normal (-Y = flat up) */
+    float     collision_impulse; /* peak collision hit this frame for SFX */
+    rv_vec3_t ground_normal;     /* averaged contact normal (-Y = flat up) */
     rv_vec3_t safe_pos;
     float     safe_yaw;
     float     air_timer;
+    float     upside_down_timer; /* auto-flip timer when resting on roof */
 } rv_car_state_t;
 
 typedef struct {
     rv_vec3_t eye;
     rv_vec3_t target;
+    rv_vec3_t up_down_hint;      /* Smoothed down-hint for subtle pipe bank feel */
     bool      initialized;
 } rv_chase_cam_t;
 
@@ -62,7 +76,7 @@ void rv_car_build_wheel_matrix(const rv_car_state_t *car,
                                int wheel_idx,
                                rv_mat4_t *out);
 
-/* Smooth third-person chase camera with anti-wall pullback */
+/* Smooth third-person chase camera with anti-wall pullback & subtle pipe bank */
 void rv_chase_cam_update(rv_chase_cam_t *cam,
                          const rv_car_state_t *car,
                          const rv_ncp_t *ncp,

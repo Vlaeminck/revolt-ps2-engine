@@ -23,24 +23,35 @@ enum {
     RV_NCP_CAMERA_ONLY  = (1u << 3)
 };
 
+/* Exact 27 Re-Volt .ncp surface material IDs (0..26) */
 enum {
-    RV_MAT_DEFAULT  = 0,
-    RV_MAT_MARBLE   = 1,
-    RV_MAT_STONE    = 2,
-    RV_MAT_WOOD     = 3,
-    RV_MAT_SAND     = 4,
-    RV_MAT_PLASTIC  = 5,
-    RV_MAT_CARPET   = 6,
-    RV_MAT_CARPET2  = 7,
-    RV_MAT_DIRT1    = 8,
-    RV_MAT_DIRT2    = 9,
-    RV_MAT_DIRT3    = 10,
-    RV_MAT_ICE1     = 11,
-    RV_MAT_ICE2     = 12,
-    RV_MAT_ICE3     = 13,
-    RV_MAT_WOOD2    = 14,
-    RV_MAT_CONVEYOR = 15,
-    RV_MAT_GRASS    = 20
+    RV_MAT_DEFAULT          = 0,
+    RV_MAT_MARBLE           = 1,
+    RV_MAT_STONE            = 2,
+    RV_MAT_WOOD             = 3,
+    RV_MAT_SAND             = 4,
+    RV_MAT_PLASTIC          = 5,
+    RV_MAT_CARPET           = 6,
+    RV_MAT_CARPET2          = 7,
+    RV_MAT_BOUNDARY         = 8,
+    RV_MAT_GLASS            = 9,
+    RV_MAT_ICE1             = 10,
+    RV_MAT_METAL            = 11,
+    RV_MAT_GRASS            = 12,
+    RV_MAT_BUMPMETAL        = 13,
+    RV_MAT_PEBBLES          = 14,
+    RV_MAT_GRAVEL           = 15,
+    RV_MAT_CONVEYOR         = 16,
+    RV_MAT_CONVEYOR2        = 17,
+    RV_MAT_DIRT1            = 18,
+    RV_MAT_DIRT2            = 19,
+    RV_MAT_DIRT3            = 20,
+    RV_MAT_ICE2             = 21,
+    RV_MAT_ICE3             = 22,
+    RV_MAT_WOOD2            = 23,
+    RV_MAT_CONVEYOR_MARKET1 = 24,
+    RV_MAT_CONVEYOR_MARKET2 = 25,
+    RV_MAT_PAVING           = 26
 };
 
 /* ---- Geometry structures (.w and .prm) ---- */
@@ -147,10 +158,16 @@ typedef struct {
     float            downforce_mod;
     rv_vec3_t        com;
     float            mass;
+    rv_vec3_t        inertia;              /* Diagonal (Ix, Iy, Iz) of BODY.Inertia 3x3 matrix */
+    float            hardness;             /* Body shell bounce elasticity */
     float            body_grip;
     float            resistance;
+    float            ang_res;              /* Base angular air damping */
+    float            res_mod;              /* Airborne angular damping scale */
+    float            spring_length[4];
     float            spring_stiffness[4];
     float            spring_damping[4];
+    float            spring_restitution[4];
     rv_wheel_param_t wheels[4];
 } rv_car_params_t;
 

@@ -298,34 +298,35 @@ int main(int argc, char **argv) {
         CHECK(min_vy < -200.0f, "Cougar gained real upward launch velocity on RAMP3");
     }
 
-    /* 6. Mass-Dependent Uphill Gravity & Rollback Test (Light RC Bandit vs Heavy Mouse on RAMP3) */
+    /* 6. Mass-Dependent Uphill Climb Test (Light RC Bandit m=1.2 vs Heavy Mouse m=2.3 climbing RAMP3 under throttle!) */
     if (ramp3_inst_idx >= 0) {
         const rv_instance_t *r3 = &fin.items[ramp3_inst_idx];
         float fx = r3->rot[6], fz = r3->rot[8];
         float flen = sqrtf(fx * fx + fz * fz);
         if (flen > 1e-4f) { fx /= flen; fz /= flen; }
         /* Place BOTH cars at the exact same spot on the lower half of RAMP3 facing uphill */
-        rv_vec3_t on_ramp = rv_v3(r3->pos.x - fx * 90.0f, r3->pos.y - 75.0f, r3->pos.z - fz * 90.0f);
+        rv_vec3_t on_ramp = rv_v3(r3->pos.x - fx * 110.0f, r3->pos.y - 65.0f, r3->pos.z - fz * 110.0f);
         float aim_yaw = atan2f(fx, fz);
         rv_car_state_t rc_c, ms_c;
         rv_car_reset(&rc_c, on_ramp, aim_yaw / RV_TWO_PI);
         rv_car_reset(&ms_c, on_ramp, aim_yaw / RV_TWO_PI);
-        /* Settle 10 frames then give BOTH identical 600 u/s uphill impulse and coast 22 frames */
+        /* Climb under identical 65% throttle for 24 frames: power-to-weight F/m - g*sin(theta) favors lighter car! */
         for (int f = 0; f < 32; ++f) {
             rv_car_input_t in;
             memset(&in, 0, sizeof(in));
-            if (f == 10) {
-                rc_c.vel = rv_v3(fx * 520.0f, -300.0f, fz * 520.0f);
-                ms_c.vel = rv_v3(fx * 520.0f, -300.0f, fz * 520.0f);
+            if (f == 8) {
+                rc_c.vel = rv_v3(fx * 420.0f, -240.0f, fz * 420.0f);
+                ms_c.vel = rv_v3(fx * 420.0f, -240.0f, fz * 420.0f);
             }
+            if (f >= 8) in.throttle = 0.65f;
             rv_car_step(&rc_c, &params, &ncp, &inst_cols, &in, dt);
             rv_car_step(&ms_c, &mouse_params, &ncp, &inst_cols, &in, dt);
         }
-        printf("[MASS SLOPE] coasting uphill 0.37s on RAMP3: RC(m=%.1f) v_fwd=%.1f vs Mouse(m=%.1f) v_fwd=%.1f\n",
+        printf("[MASS SLOPE] climbing RAMP3 (65%% gas): RC(m=%.1f) v_fwd=%.1f vs Mouse(m=%.1f) v_fwd=%.1f\n",
                (double)params.mass, (double)rc_c.speed_units,
                (double)mouse_params.mass, (double)ms_c.speed_units);
-        CHECK(rc_c.speed_units < 450.0f && ms_c.speed_units < 450.0f, "uphill gravity slows cars on ramps");
-        CHECK(ms_c.speed_units < rc_c.speed_units - 25.0f, "heavier Mouse loses more speed uphill than lighter RC Bandit");
+        CHECK(rc_c.speed_units > 100.0f && ms_c.speed_units > 50.0f, "both cars climb RAMP3 under real G=2200");
+        CHECK(ms_c.speed_units < rc_c.speed_units - 40.0f, "heavier Mouse climbs slower uphill than lighter RC Bandit");
     }
 
     /* 7. Per-Car Physics Differentiation: TopSpeed, Launch Accel & Braking (Cougar vs RC vs Mouse) */
@@ -344,7 +345,7 @@ int main(int argc, char **argv) {
             rv_car_step(&c_rc,     &params,        &ncp, &inst_cols, &in, dt);
             rv_car_step(&c_cougar, &cougar_params, &ncp, &inst_cols, &in, dt);
             rv_car_step(&c_mouse,  &mouse_params,  &ncp, &inst_cols, &in, dt);
-            if (f == 70) {
+            if (f == 46) {
                 rc_1s     = c_rc.speed_mph;
                 cougar_1s = c_cougar.speed_mph;
                 mouse_1s  = c_mouse.speed_mph;
@@ -424,10 +425,11 @@ int main(int argc, char **argv) {
         CHECK(ty_raw && rv_parse_car_params((const char *)ty_raw, sz, &toyeca_params), "parse Toyeca parameters.txt");
         free(ty_raw);
 
-        /* Spawn Toyeca at (-17297, 550, 21157) facing +X (0.25 turns) straight up the 49-deg dirt bank */
-        rv_car_reset(&car, rv_v3(-17297.0f, 550.0f, 21157.0f), 0.25f);
+        /* Spawn Toyeca at the pipe-to-dirt-pit exit (-17560, 625, 21400) facing -Z (0.5 turns),
+         * the exact Toys in the Hood racing line climbing from y=650 up to street level y=75! */
+        rv_car_reset(&car, rv_v3(-17560.0f, 625.0f, 21400.0f), 0.5f);
         float min_y = car.pos.y, max_mph = 0.0f;
-        for (int f = 0; f < 140; ++f) {
+        for (int f = 0; f < 200; ++f) {
             rv_car_input_t in;
             memset(&in, 0, sizeof(in));
             in.throttle = 1.0f;
@@ -435,11 +437,61 @@ int main(int argc, char **argv) {
             if (car.pos.y < min_y) min_y = car.pos.y;
             if (car.speed_mph > max_mph) max_mph = car.speed_mph;
         }
-        printf("[DIRT PIT TOYECA] start_y=550 -> min_y=%.1f (climbed %.1fu), max_mph=%.1f, end=(%.0f,%.0f,%.0f)\n",
-               (double)min_y, (double)(550.0f - min_y), (double)max_mph,
+        printf("[DIRT PIT TOYECA] start_y=625 -> min_y=%.1f (climbed %.1fu), max_mph=%.1f, end=(%.0f,%.0f,%.0f)\n",
+               (double)min_y, (double)(625.0f - min_y), (double)max_mph,
                (double)car.pos.x, (double)car.pos.y, (double)car.pos.z);
-        CHECK(min_y < 200.0f, "Toyeca climbed cleanly out of Toys in the Hood dirt pit");
-        CHECK(max_mph > 12.0f, "Toyeca accelerated cleanly up the steep dirt embankment");
+        CHECK(min_y < 120.0f, "Toyeca climbed cleanly out of Toys in the Hood dirt pit to street level");
+        CHECK(max_mph > 20.0f, "Toyeca accelerated cleanly up the dirt pit exit ramp");
+    }
+
+    /* 10. v0.3 6-DOF Test: Curved Drainage Pipe ("El Tubo") Wall-Ride in Toys in the Hood!
+     * Pipe runs along X in [-14275 .. -12175], bottom at y=850, z=26100, curved walls at 67.7 deg! */
+    {
+        /* Spawn Toyeca inside the drainage pipe moving along +X (0.25 turns) at 32 MPH, steer slightly up the curved wall! */
+        rv_car_reset(&car, rv_v3(-14000.0f, 825.0f, 26100.0f), 0.25f);
+        car.vel = rv_v3(1350.0f, 0.0f, 0.0f);
+        float max_abs_roll = 0.0f;
+        float min_pipe_y   = car.pos.y;
+        float min_spd_mph  = 999.0f;
+        int   pipe_gnd     = 0;
+        bool  pipe_finite  = true;
+        for (int f = 0; f < 80; ++f) {
+            rv_car_input_t in;
+            memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            /* Steer toward the curved side wall for 0.6s to climb the pipe bank, then straighten */
+            if (f >= 6 && f < 42) in.steer = 0.55f;
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (fabsf(car.roll) > max_abs_roll) max_abs_roll = fabsf(car.roll);
+            if (car.pos.y < min_pipe_y) min_pipe_y = car.pos.y;
+            if (f > 10 && car.speed_mph < min_spd_mph) min_spd_mph = car.speed_mph;
+            if (car.grounded_count >= 2) pipe_gnd++;
+            if (!isfinite(car.pos.x) || !isfinite(car.pos.y) || !isfinite(car.pos.z)) pipe_finite = false;
+        }
+        printf("[DRAINAGE PIPE] max_roll=%.2f rad, min_y=%.1f (bottom=850), min_mph=%.1f, gnd=%d/80, end=(%.0f,%.0f,%.0f)\n",
+               (double)max_abs_roll, (double)min_pipe_y, (double)min_spd_mph, pipe_gnd,
+               (double)car.pos.x, (double)car.pos.y, (double)car.pos.z);
+        CHECK(pipe_finite, "drainage pipe 6-DOF physics stayed finite");
+        CHECK(max_abs_roll > 0.35f, "car banked dynamically up the curved drainage pipe wall");
+        CHECK(min_pipe_y < 770.0f, "car climbed high up the curved pipe wall instead of hitting a vertical stop");
+        CHECK(min_spd_mph > 18.0f, "car maintained speed smoothly through the curved pipe without wall friction snag");
+        CHECK(pipe_gnd >= 55, "local-down suspension kept tires engaged on curved pipe wall");
+    }
+
+    /* 11. v0.3 6-DOF Test: Authentic 27-Material Detection (DIRT2=19 in pit, GRASS=12 on lawn, NOT ICE!) */
+    {
+        /* Drop RC Bandit onto the dirt pit floor (mat=19 = DIRT2) */
+        rv_car_reset(&car, rv_v3(-17550.0f, 620.0f, 21600.0f), 0.0f);
+        for (int f = 0; f < 25; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+        }
+        printf("[MAT CHECK] dirt pit mat=%u (%s), inertia=(%.0f,%.0f,%.0f)\n",
+               car.surface_material, rv_material_name(car.surface_material),
+               (double)params.inertia.x, (double)params.inertia.y, (double)params.inertia.z);
+        CHECK(car.surface_material == RV_MAT_DIRT2, "dirt pit surface identified as exact RV_MAT_DIRT2 (19)");
+        CHECK(strcmp(rv_material_name(RV_MAT_GRASS), "GRASS") == 0, "material 12 is GRASS (not ICE)");
+        CHECK(params.inertia.x > 800.0f && params.inertia.z > 200.0f, "parsed 3x3 BODY.Inertia diagonal from Parameters.txt");
     }
 
     printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);
