@@ -76,20 +76,62 @@ def track_category(track_id: str) -> str:
     return "RACE"
 
 
-def parse_car_meta(params_path: Path, fallback: str) -> tuple[str, float, float, float, str]:
+def parse_car_meta(params_path: Path, fallback: str) -> tuple[str, float, float, float, str, str, int]:
     text = params_path.read_text(errors="ignore")
     m_nm = re.search(r'(?im)^\s*Name\s+"([^"]+)"', text)
     m_ts = re.search(r'(?im)^\s*TopSpeed\s+([0-9.]+)', text)
     m_ac = re.search(r'(?im)^\s*Acc\s+([0-9.]+)', text)
     m_ms = re.search(r'(?is)BODY\s*\{[^}]*\bMass\s+([0-9.]+)', text)
     m_tr = re.search(r'(?im)^\s*Trans\s+([0-9]+)', text)
+    m_cl = re.search(r'(?im)^\s*Class\s+([0-9]+)', text)
+    m_rt = re.search(r'(?im)^\s*Rating\s+([0-9]+)', text)
     name = m_nm.group(1).strip() if m_nm else fallback
     ts   = float(m_ts.group(1)) if m_ts else 33.5
     acc  = float(m_ac.group(1)) if m_ac else 5.5
     mass = float(m_ms.group(1)) if m_ms else 1.5
     tr   = int(m_tr.group(1)) if m_tr else 0
+    cl   = int(m_cl.group(1)) if m_cl else 0
+    rt   = int(m_rt.group(1)) if m_rt else 1
     drive = "FWD" if tr == 1 else ("RWD" if tr == 2 else "4WD")
-    return name, ts, acc, mass, drive
+    ccls  = "GLOW" if cl == 1 else ("SPEC" if cl >= 2 else "ELEC")
+    return name, ts, acc, mass, drive, ccls, rt
+
+
+def resolve_rel_ci(root: Path, rel_str: str) -> Path | None:
+    parts = [p for p in rel_str.replace("\\", "/").split("/") if p]
+    cur = root
+    for idx, part in enumerate(parts):
+        pl = part.lower()
+        if idx < len(parts) - 1:
+            cur = find_dir_ci(cur, pl)
+        else:
+            cur = find_ci(cur, pl)
+        if cur is None:
+            return None
+    return cur
+
+
+def stage_misc_models(assets_root: Path, iso_root: Path) -> int:
+    misc_map = [
+        ("cars/misc/Aerial.m",  "AERIAL.PRM"),
+        ("cars/misc/Aerialt.m", "AERIALT.PRM"),
+        ("models/pickup.m",     "PICKUP.PRM"),
+        ("models/firework.m",   "FIREWORK.PRM"),
+        ("models/wbomb.m",      "WBOMB.PRM"),
+        ("models/star.m",       "STAR.PRM"),
+    ]
+    dst = iso_root / "MISC"
+    dst.mkdir(parents=True, exist_ok=True)
+    ok = 0
+    for rel_src, dst_name in misc_map:
+        src = resolve_rel_ci(assets_root, rel_src)
+        if src and src.stat().st_size > 4:
+            shutil.copy2(src, dst / dst_name)
+            ok += 1
+        else:
+            print(f"[WARN] Shared misc model missing: {rel_src}")
+    print(f"[MISC] Staged {ok}/{len(misc_map)} shared models (aerial, pickups, weapons)")
+    return ok
 
 
 def parse_car_tpage(params_path: Path) -> str | None:
@@ -268,14 +310,27 @@ def stage_track(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: li
         shutil.copy2(taz_src, dst / "WORLD.TAZ")
         has_taz = True
 
+    # Optional .fan AI nodes & .fob track objects (pickups oid=30)
+    fan_src = find_ci(tdir, f"{tl}.fan")
+    has_fan = False
+    if fan_src and fan_src.stat().st_size >= 4:
+        shutil.copy2(fan_src, dst / "WORLD.FAN")
+        has_fan = True
+
+    fob_src = find_ci(tdir, f"{tl}.fob")
+    has_fob = False
+    if fob_src and fob_src.stat().st_size >= 4:
+        shutil.copy2(fob_src, dst / "WORLD.FOB")
+        has_fob = True
+
     name = parse_inf_name(inf_src, tid_u)
     cat  = track_category(tdir.name)
-    print(f"[TRACK] {tid_u:8s} ({cat:6s}) -> '{name}' ({tex_count} tex, sky={sky_count}, inst={inst_models}p/{inst_ncps}c, taz={'Y' if has_taz else 'N'})")
+    print(f"[TRACK] {tid_u:8s} ({cat:6s}) -> '{name}' ({tex_count} tex, sky={sky_count}, inst={inst_models}p/{inst_ncps}c, taz={'Y' if has_taz else 'N'}, fan={'Y' if has_fan else 'N'}, fob={'Y' if has_fob else 'N'})")
     return tid_u, name, cat
 
 
 def stage_car(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list,
-              car_id: str) -> tuple[str, str, float, float, float, str] | None:
+              car_id: str) -> tuple[str, str, float, float, float, str, str, int] | None:
     cdir = find_dir_ci(assets_root / "cars", car_id.lower())
     if not cdir:
         print(f"[WARN] Car folder missing: {car_id}")
@@ -306,6 +361,20 @@ def stage_car(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list
             shutil.copy2(wf, dst / dst_name)
             w_ok += 1
 
+    # Pack per-car sub-models (MODEL 5..16: spring, axle, pin, spinner/head/radar/key)
+    par_text = par_src.read_text(errors="ignore")
+    sub_ok = 0
+    for m in re.finditer(r'(?im)^\s*MODEL\s+(\d+)\s+"([^"]+)"', par_text):
+        midx = int(m.group(1))
+        mrel = m.group(2).strip()
+        if 5 <= midx <= 16 and mrel.upper() != "NONE":
+            msrc = resolve_rel_ci(assets_root, mrel)
+            if not msrc:
+                msrc = find_ci(cdir, Path(mrel.replace("\\", "/")).name.lower())
+            if msrc and msrc.stat().st_size > 4:
+                shutil.copy2(msrc, dst / f"M{midx}.PRM")
+                sub_ok += 1
+
     tpage_name = parse_car_tpage(par_src)
     car_bmp = find_ci(cdir, tpage_name) if tpage_name else None
     if not car_bmp:
@@ -318,9 +387,9 @@ def stage_car(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list
     if car_bmp:
         queue_tex(tex_jobs, cache_dir, car_bmp, dst / "CAR.R2T", max_dim=256, use_colorkey=True)
 
-    name, ts, acc, mass, drive = parse_car_meta(par_src, cid_u)
-    print(f"[CAR]   {cid_u:8s} ({drive}) -> '{name}' (top={ts:.1f}, acc={acc:.1f}, m={mass:.1f}, w={w_ok})")
-    return cid_u, name, ts, acc, mass, drive
+    name, ts, acc, mass, drive, ccls, rt = parse_car_meta(par_src, cid_u)
+    print(f"[CAR]   {cid_u:8s} ({drive}/{ccls}) -> '{name}' (top={ts:.1f}, acc={acc:.1f}, m={mass:.1f}, w={w_ok}, sub={sub_ok})")
+    return cid_u, name, ts, acc, mass, drive, ccls, rt
 
 
 def main() -> int:
@@ -359,6 +428,9 @@ def main() -> int:
     sys_cnf = f"BOOT2 = cdrom0:\\{args.elf_name};1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"
     (iso_root / "SYSTEM.CNF").write_bytes(sys_cnf.encode("ascii"))
 
+    # Stage shared models (aerial whip/tip, pickups, firework, water balloon, star)
+    stage_misc_models(assets_root, iso_root)
+
     track_list = discover_all_tracks(assets_root) if args.tracks.strip().lower() == "all" \
         else [x.strip() for x in args.tracks.split(",") if x.strip()]
     car_list = discover_all_cars(assets_root) if args.cars.strip().lower() == "all" \
@@ -366,7 +438,7 @@ def main() -> int:
 
     tex_jobs: list = []
     used_track_ids: set[str] = set()
-    manifest_lines = ["# RE-VOLT PS2 ENGINE ASSET MANIFEST v2"]
+    manifest_lines = ["# RE-VOLT PS2 ENGINE ASSET MANIFEST v3"]
 
     tracks_added = 0
     for tid in track_list:
@@ -379,7 +451,7 @@ def main() -> int:
     for cid in car_list:
         res = stage_car(assets_root, iso_root, cache_dir, tex_jobs, cid)
         if res:
-            manifest_lines.append(f"CAR|{res[0]}|{res[1]}|{res[2]:.1f}|{res[3]:.1f}|{res[4]:.1f}|{res[5]}")
+            manifest_lines.append(f"CAR|{res[0]}|{res[1]}|{res[2]:.1f}|{res[3]:.1f}|{res[4]:.1f}|{res[5]}|{res[6]}|{res[7]}")
             cars_added += 1
 
     if tracks_added == 0 or cars_added == 0:

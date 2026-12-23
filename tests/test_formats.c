@@ -308,6 +308,69 @@ static void test_real_assets(const char *assets_root) {
         CHECK(tex.width == 256 && tex.height == 256, "real Car.BMP 256x256");
         free(bmp_raw);
     }
+
+    /* 3. v0.5 Real Assets: .fan AI nodes, .fob pickups, Aerial/Pickup PRMs, RC sub-models & Pest Control */
+    snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.fan", assets_root);
+    uint8_t *fan_raw = load_host_file(path, &sz);
+    CHECK(fan_raw != NULL, "read real nhood1.fan");
+    if (fan_raw) {
+        rv_fan_t fan;
+        CHECK(rv_parse_fan(fan_raw, sz, &arena, &fan), "parse real nhood1.fan");
+        CHECK(fan.count == 214 && fan.start_node == 10, "real nhood1.fan 214 nodes, start=10");
+        CHECK(fan.nodes[10].next_link[0] >= 0 && fan.nodes[10].next_link[0] < fan.count, "real nhood1.fan valid link");
+        printf("[INFO] Real nhood1.fan: %d nodes, start=%d, dist=%.0f\n", fan.count, fan.start_node, (double)fan.total_dist);
+        free(fan_raw);
+    }
+
+    snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.fob", assets_root);
+    uint8_t *fob_raw = load_host_file(path, &sz);
+    CHECK(fob_raw != NULL, "read real nhood1.fob");
+    if (fob_raw) {
+        rv_fob_t fob;
+        CHECK(rv_parse_fob(fob_raw, sz, &arena, &fob), "parse real nhood1.fob");
+        CHECK(fob.count == 62 && fob.pickup_count == 27, "real nhood1.fob 62 objects, 27 pickups");
+        printf("[INFO] Real nhood1.fob: %d objects, %d pickups (oid=30)\n", fob.count, fob.pickup_count);
+        free(fob_raw);
+    }
+
+    snprintf(path, sizeof(path), "%s/cars/misc/Aerial.m", assets_root);
+    uint8_t *aer_raw = load_host_file(path, &sz);
+    CHECK(aer_raw != NULL, "read real Aerial.m");
+    if (aer_raw) {
+        rv_prm_t aer;
+        CHECK(rv_parse_prm(aer_raw, sz, &arena, &aer) && aer.mesh.poly_count == 3, "parse real Aerial.m");
+        free(aer_raw);
+    }
+
+    snprintf(path, sizeof(path), "%s/models/pickup.m", assets_root);
+    uint8_t *pk_raw = load_host_file(path, &sz);
+    CHECK(pk_raw != NULL, "read real models/pickup.m");
+    if (pk_raw) {
+        rv_prm_t pk;
+        CHECK(rv_parse_prm(pk_raw, sz, &arena, &pk) && pk.mesh.poly_count == 45, "parse real pickup.m");
+        free(pk_raw);
+    }
+
+    snprintf(path, sizeof(path), "%s/cars/rc/Parameters.txt", assets_root);
+    uint8_t *rc2_raw = load_host_file(path, &sz);
+    if (rc2_raw) {
+        rv_car_params_t rc;
+        CHECK(rv_parse_car_params((const char *)rc2_raw, sz, &rc), "parse RC Bandit v0.5 blocks");
+        CHECK(rc.car_class == 0 && rc.has_aerial && rc.axle_model[0] == 9 && rc.spring_model[0] == 5 && rc.pin_model[0] == 13,
+              "RC Bandit Electric + Aerial + Axle + Spring + Pin parsed");
+        free(rc2_raw);
+    }
+
+    snprintf(path, sizeof(path), "%s/cars/tc3/parameters.txt", assets_root);
+    uint8_t *pc_raw = load_host_file(path, &sz);
+    CHECK(pc_raw != NULL, "read real Pest Control (tc3) parameters.txt");
+    if (pc_raw) {
+        rv_car_params_t pc;
+        CHECK(rv_parse_car_params((const char *)pc_raw, sz, &pc), "parse Pest Control parameters.txt");
+        CHECK(pc.car_class == 1 && pc.trans == 2 && pc.under_max > 0.90f && pc.under_rear < 900.0f,
+              "Pest Control Glow + RWD + high UnderMax=0.95 + low UnderRear=734 parsed");
+        free(pc_raw);
+    }
 }
 
 int main(int argc, char **argv) {

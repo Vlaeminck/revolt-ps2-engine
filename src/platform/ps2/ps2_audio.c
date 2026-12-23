@@ -18,6 +18,8 @@ static int16_t  g_pcm[AUDIO_FRAME_SMPS] RV_ALIGN(64);
 static float    g_motor_phase = 0.0f;
 static float    g_beep_phase  = 0.0f;
 static float    g_beep_freq   = 880.0f;
+static float    g_beep_end    = 880.0f;
+static int      g_beep_total  = 1;
 static int      g_beep_rem    = 0;
 static int      g_crash_rem   = 0;
 static float    g_crash_amp   = 0.0f;
@@ -76,18 +78,31 @@ void ps2_audio_play_crash(float strength_0_to_1) {
 }
 
 void ps2_audio_play_beep(float freq_hz, float duration_sec) {
-    g_beep_freq = RV_CLAMP(freq_hz, 200.0f, 3000.0f);
-    g_beep_rem  = (int)(RV_CLAMP(duration_sec, 0.02f, 0.5f) * (float)AUDIO_FREQ);
+    g_beep_freq  = RV_CLAMP(freq_hz, 160.0f, 3200.0f);
+    g_beep_end   = g_beep_freq;
+    g_beep_total = (int)(RV_CLAMP(duration_sec, 0.02f, 0.5f) * (float)AUDIO_FREQ);
+    if (g_beep_total < 1) g_beep_total = 1;
+    g_beep_rem   = g_beep_total;
 }
 
-void ps2_audio_update(float rpm_norm, bool engine_active) {
+void ps2_audio_play_sweep(float f_start_hz, float f_end_hz, float duration_sec) {
+    g_beep_freq  = RV_CLAMP(f_start_hz, 120.0f, 3200.0f);
+    g_beep_end   = RV_CLAMP(f_end_hz,   120.0f, 3200.0f);
+    g_beep_total = (int)(RV_CLAMP(duration_sec, 0.04f, 0.6f) * (float)AUDIO_FREQ);
+    if (g_beep_total < 1) g_beep_total = 1;
+    g_beep_rem   = g_beep_total;
+}
+
+void ps2_audio_update(float rpm_norm, bool engine_active, int car_class, bool turbo_active) {
     if (!g_audio_ready) return;
 
     float rpm = RV_CLAMP(rpm_norm, 0.0f, 1.0f);
-    /* Characteristic RC electric motor whine + harmonic buzz */
-    float base_freq = 140.0f + rpm * 680.0f;
+    float turbo_mul = turbo_active ? 1.24f : 1.0f;
+    /* Distinct Electric (Class 0: smooth high RC whine) vs Glow (Class 1: throaty 2-stroke nitro buzz) */
+    float base_freq = (car_class == 1)
+        ? ((82.0f + rpm * 290.0f) * turbo_mul)
+        : ((155.0f + rpm * 720.0f) * turbo_mul);
     float motor_step = (base_freq * RV_TWO_PI) / (float)AUDIO_FREQ;
-    float beep_step  = (g_beep_freq * RV_TWO_PI) / (float)AUDIO_FREQ;
 
     for (int i = 0; i < AUDIO_FRAME_SMPS; ++i) {
         float mix = 0.0f;
@@ -95,10 +110,20 @@ void ps2_audio_update(float rpm_norm, bool engine_active) {
         if (engine_active) {
             g_motor_phase += motor_step;
             if (g_motor_phase > RV_TWO_PI) g_motor_phase -= RV_TWO_PI;
-            float fund = sinf(g_motor_phase);
-            float harm = sinf(g_motor_phase * 2.0f) * 0.45f + sinf(g_motor_phase * 3.0f) * 0.2f;
-            float vol  = 0.08f + rpm * 0.14f;
-            mix += (fund + harm) * vol;
+            if (car_class == 1) {
+                /* Glow / Nitro combustion: richer odd+even sawtooth-like growl */
+                float saw  = (g_motor_phase / RV_PI) - 1.0f;
+                float fund = sinf(g_motor_phase) * 0.55f + saw * 0.45f;
+                float harm = sinf(g_motor_phase * 2.0f) * 0.25f;
+                float vol  = 0.10f + rpm * 0.15f;
+                mix += (fund + harm) * vol;
+            } else {
+                /* Electric RC motor: crisp high-pitched servo whine */
+                float fund = sinf(g_motor_phase);
+                float harm = sinf(g_motor_phase * 2.0f) * 0.42f + sinf(g_motor_phase * 3.0f) * 0.18f;
+                float vol  = 0.07f + rpm * 0.14f;
+                mix += (fund + harm) * vol;
+            }
         }
 
         if (g_crash_rem > 0) {
@@ -108,7 +133,9 @@ void ps2_audio_update(float rpm_norm, bool engine_active) {
         }
 
         if (g_beep_rem > 0) {
-            g_beep_phase += beep_step;
+            float prog = 1.0f - ((float)g_beep_rem / (float)g_beep_total);
+            float f_cur = g_beep_freq + (g_beep_end - g_beep_freq) * prog;
+            g_beep_phase += (f_cur * RV_TWO_PI) / (float)AUDIO_FREQ;
             if (g_beep_phase > RV_TWO_PI) g_beep_phase -= RV_TWO_PI;
             mix += sinf(g_beep_phase) * 0.24f;
             g_beep_rem--;

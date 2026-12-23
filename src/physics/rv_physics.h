@@ -46,18 +46,38 @@ typedef struct {
     float     wheel_prev_comp[4];/* previous substep compression for damper */
     float     wheel_load[4];     /* current normal force F_susp on each wheel */
     bool      wheel_grounded[4];
+    rv_vec3_t wheel_hit_pos[4];  /* exact 3D ground contact patch for skidmarks */
+    rv_vec3_t wheel_hit_norm[4]; /* ground normal at each wheel */
+    float     wheel_slip[4];     /* [0..1] dynamic tire slip intensity (cornering + braking + drift) */
+    uint32_t  wheel_mat[4];      /* surface material under each wheel */
     int       grounded_count;
 
     uint32_t  surface_material;
     float     speed_units;       /* signed forward speed along car->fwd (units/s) */
     float     speed_mph;
     float     engine_rpm_norm;   /* [0.0f .. 1.0f] for audio & HUD */
+    float     glow_rpm;          /* [0.0f .. 1.0f] nitro/glow spool state for Class 1 cars */
     float     collision_impulse; /* peak collision hit this frame for SFX */
     rv_vec3_t ground_normal;     /* averaged contact normal (-Y = flat up) */
     rv_vec3_t safe_pos;
     float     safe_yaw;
     float     air_timer;
     rv_handling_mode_t handling_mode;
+
+    /* Animated manual flip (Triangle), power-up timers & visual sub-parts */
+    float     flip_anim_timer;   /* >0 while executing physics-driven roll-righting hop */
+    float     flip_anim_dir;     /* +1 or -1 roll direction */
+    float     turbo_timer;       /* >0 Battery Turbo active */
+    float     oil_spin_timer;    /* >0 Oil Slick spinout active */
+    float     shield_timer;      /* >0 Star Shield invulnerability active */
+    float     spinner_angle;     /* radians for SPINNER (Sarge radar, Clockwork key) */
+
+    /* Flexible RC whip antenna pendulum-spring state (chassis local XZ deflection) */
+    rv_vec3_t prev_vel;
+    float     aerial_bend_x;
+    float     aerial_bend_z;
+    float     aerial_vel_x;
+    float     aerial_vel_z;
 } rv_car_state_t;
 
 typedef struct {
@@ -75,12 +95,37 @@ void rv_car_step(rv_car_state_t *car,
                  const rv_car_input_t *in,
                  float dt);
 
-/* Build world transform matrices for body and each wheel [0..3] */
+/* Apply an external 6-DOF linear + angular impulse scaled by 1/Mass and I^-1 */
+void rv_car_apply_impulse(rv_car_state_t *car,
+                          const rv_car_params_t *params,
+                          rv_vec3_t impulse_world,
+                          rv_vec3_t hit_offset_world);
+
+/* Build world transform matrices for body, wheels, axles, springs, pins, spinner & flexible aerial */
 void rv_car_build_body_matrix(const rv_car_state_t *car, rv_mat4_t *out);
 void rv_car_build_wheel_matrix(const rv_car_state_t *car,
                                const rv_car_params_t *params,
                                int wheel_idx,
                                rv_mat4_t *out);
+bool rv_car_build_axle_matrix(const rv_car_state_t *car,
+                              const rv_car_params_t *params,
+                              int wheel_idx,
+                              rv_mat4_t *out);
+bool rv_car_build_spring_matrix(const rv_car_state_t *car,
+                                const rv_car_params_t *params,
+                                int wheel_idx,
+                                rv_mat4_t *out);
+bool rv_car_build_pin_matrix(const rv_car_state_t *car,
+                             const rv_car_params_t *params,
+                             int wheel_idx,
+                             rv_mat4_t *out);
+bool rv_car_build_spinner_matrix(const rv_car_state_t *car,
+                                 const rv_car_params_t *params,
+                                 rv_mat4_t *out);
+bool rv_car_build_aerial_matrices(const rv_car_state_t *car,
+                                  const rv_car_params_t *params,
+                                  rv_mat4_t seg_out[3],
+                                  rv_mat4_t *tip_out);
 
 /* Smooth third-person chase camera with anti-wall pullback, subtle pipe bank & rear-view */
 void rv_chase_cam_update(rv_chase_cam_t *cam,

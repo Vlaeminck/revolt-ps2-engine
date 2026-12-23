@@ -3,6 +3,8 @@
 #include "common/rv_arena.h"
 #include "formats/rv_formats.h"
 #include "physics/rv_physics.h"
+#include "game/rv_ai.h"
+#include "game/rv_weapons.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -494,7 +496,7 @@ int main(int argc, char **argv) {
         CHECK(params.inertia.x > 800.0f && params.inertia.z > 200.0f, "parsed 3x3 BODY.Inertia diagonal from Parameters.txt");
     }
 
-    /* 12. v0.3.1 Test: Manual Flip Only (stays upside-down until flip_car button pressed!) */
+    /* 12. v0.5 Test: Manual Animated Flip (stays upside-down until Triangle pressed, then hops & rolls upright!) */
     {
         rv_car_reset(&car, inf.start_pos, inf.start_rot);
         /* Invert the car upside down (roof on road) */
@@ -505,14 +507,24 @@ int main(int argc, char **argv) {
             rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
         }
         bool stayed_flipped = (car.down.y < -0.25f);
+        float y_before_flip = car.pos.y;
         rv_car_input_t flip_in; memset(&flip_in, 0, sizeof(flip_in));
         flip_in.flip_car = true;
         rv_car_step(&car, &params, &ncp, &inst_cols, &flip_in, dt);
-        bool manual_flipped = (car.down.y > 0.90f);
-        printf("[MANUAL FLIP] after 3.0s upside-down: stayed=%d (down.y=%.2f), after flip_car=%d\n",
-               stayed_flipped ? 1 : 0, (double)car.down.y, manual_flipped ? 1 : 0);
+        float min_flip_y = car.pos.y;
+        bool mid_air_rolling = (car.flip_anim_timer > 0.3f && car.down.y < 0.85f);
+        for (int f = 0; f < 55; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (car.pos.y < min_flip_y) min_flip_y = car.pos.y;
+        }
+        bool manual_flipped = (car.down.y > 0.85f);
+        printf("[ANIMATED FLIP] stayed=%d, hop=%.1fu, mid_roll=%d, landed_down_y=%.2f\n",
+               stayed_flipped ? 1 : 0, (double)(y_before_flip - min_flip_y),
+               mid_air_rolling ? 1 : 0, (double)car.down.y);
         CHECK(stayed_flipped, "upside-down car stays flipped (no auto-flip)");
-        CHECK(manual_flipped, "manual flip_car button flips car cleanly upright in place");
+        CHECK(mid_air_rolling && (y_before_flip - min_flip_y) > 15.0f, "manual flip executes animated physics hop+roll");
+        CHECK(manual_flipped, "animated flip finishes cleanly upright on 4 wheels");
     }
 
     /* 13. v0.3.1 Test: Rear-View Camera (L1 look_back) & Arcade vs Simulation Differentiation */
@@ -553,6 +565,166 @@ int main(int argc, char **argv) {
                (double)arc_30f, (double)sim_30f, (double)arc_max_roll, (double)sim_max_roll, (double)dot_rear);
         CHECK(arc_30f > sim_30f + 1.0f, "Arcade launches snappier than Simulation");
         CHECK(sim_max_roll > arc_max_roll + 0.02f, "Simulation exhibits noticeably deeper body roll in hard turns");
+    }
+
+    /* 14. v0.5 Test: Per-Car Personality (Pest Control Glow/RWD oversteer vs Toyeca 4WD + Skidmarks!) */
+    {
+        snprintf(path, sizeof(path), "%s/cars/tc3/parameters.txt", assets);
+        uint8_t *pc_raw = load_file(path, &sz);
+        snprintf(path, sizeof(path), "%s/cars/toyeca/parameters.txt", assets);
+        uint8_t *ty_raw = load_file(path, &sz);
+        size_t sz_pc = 0, sz_ty = 0;
+        free(pc_raw); free(ty_raw);
+        snprintf(path, sizeof(path), "%s/cars/tc3/parameters.txt", assets);
+        pc_raw = load_file(path, &sz_pc);
+        snprintf(path, sizeof(path), "%s/cars/toyeca/parameters.txt", assets);
+        ty_raw = load_file(path, &sz_ty);
+
+        rv_car_params_t p_pc, p_ty;
+        CHECK(pc_raw && rv_parse_car_params((const char *)pc_raw, sz_pc, &p_pc), "parse Pest Control for personality test");
+        CHECK(ty_raw && rv_parse_car_params((const char *)ty_raw, sz_ty, &p_ty), "parse Toyeca for personality test");
+        free(pc_raw); free(ty_raw);
+
+        rv_car_state_t c_pc, c_ty;
+        memset(&c_pc, 0, sizeof(c_pc)); memset(&c_ty, 0, sizeof(c_ty));
+        rv_car_reset(&c_pc, inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_ty, inf.start_pos, inf.start_rot);
+
+        float pc_slip_sum = 0.0f, ty_slip_sum = 0.0f;
+        float pc_lat_max  = 0.0f, ty_lat_max  = 0.0f;
+        for (int f = 0; f < 95; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            in.throttle = 1.0f;
+            if (f >= 45 && f < 85) in.steer = 0.85f;
+            rv_car_step(&c_pc, &p_pc, &ncp, &inst_cols, &in, dt);
+            rv_car_step(&c_ty, &p_ty, &ncp, &inst_cols, &in, dt);
+            if (f >= 45 && f < 85) {
+                pc_slip_sum += c_pc.wheel_slip[2] + c_pc.wheel_slip[3];
+                ty_slip_sum += c_ty.wheel_slip[2] + c_ty.wheel_slip[3];
+                float lp = fabsf(rv_v3_dot(c_pc.vel, c_pc.right));
+                float lt = fabsf(rv_v3_dot(c_ty.vel, c_ty.right));
+                if (lp > pc_lat_max) pc_lat_max = lp;
+                if (lt > ty_lat_max) ty_lat_max = lt;
+            }
+        }
+        printf("[PERSONALITY] Pest Control (Glow/RWD): lat=%.0f slip=%.1f | Toyeca (4WD): lat=%.0f slip=%.1f\n",
+               (double)pc_lat_max, (double)pc_slip_sum, (double)ty_lat_max, (double)ty_slip_sum);
+        CHECK(pc_slip_sum > 2.0f, "cornering generates live wheel_slip for 3D skidmarks");
+        CHECK(pc_slip_sum > ty_slip_sum * 1.15f, "Pest Control RWD/UnderMax=0.95 slides tail noticeably more than Toyeca 4WD");
+    }
+
+    /* 15. v0.5 Test: Mass-Dependent 6-DOF Impact (1/Mass: Light R6 Turbo vs Heavy Mouse!) */
+    {
+        snprintf(path, sizeof(path), "%s/cars/r5/parameters.txt", assets);
+        size_t sz_l = 0, sz_h = 0;
+        uint8_t *l_raw = load_file(path, &sz_l);
+        snprintf(path, sizeof(path), "%s/cars/mouse/parameters.txt", assets);
+        uint8_t *h_raw = load_file(path, &sz_h);
+
+        rv_car_params_t p_light, p_heavy;
+        CHECK(l_raw && rv_parse_car_params((const char *)l_raw, sz_l, &p_light), "parse light car (R6 Turbo)");
+        CHECK(h_raw && rv_parse_car_params((const char *)h_raw, sz_h, &p_heavy), "parse heavy car (Mouse)");
+        free(l_raw); free(h_raw);
+
+        rv_car_state_t c_light, c_heavy;
+        memset(&c_light, 0, sizeof(c_light)); memset(&c_heavy, 0, sizeof(c_heavy));
+        rv_car_reset(&c_light, inf.start_pos, inf.start_rot);
+        rv_car_reset(&c_heavy, inf.start_pos, inf.start_rot);
+
+        /* Apply IDENTICAL Firework blast impulse to both cars */
+        rv_vec3_t blast = rv_v3(0.0f, -900.0f, 800.0f);
+        rv_vec3_t hit_r = rv_v3(16.0f, 8.0f, -18.0f);
+        rv_car_apply_impulse(&c_light, &p_light, blast, hit_r);
+        rv_car_apply_impulse(&c_heavy, &p_heavy, blast, hit_r);
+
+        float v_light = -c_light.vel.y;
+        float v_heavy = -c_heavy.vel.y;
+        float w_light = rv_v3_len(c_light.ang_vel);
+        float w_heavy = rv_v3_len(c_heavy.ang_vel);
+        printf("[1/MASS IMPACT] Light (%.1fkg): vy=%.0f w=%.2f | Heavy (%.1fkg): vy=%.0f w=%.2f\n",
+               (double)p_light.mass, (double)v_light, (double)w_light,
+               (double)p_heavy.mass, (double)v_heavy, (double)w_heavy);
+        CHECK(v_light > v_heavy * 1.8f, "light car launches far higher than heavy car under identical weapon impulse");
+        CHECK(w_light > w_heavy * 1.3f, "light car tumbles with stronger angular velocity than heavy car");
+    }
+
+    /* 16. v0.5 Test: Flexible RC Whip Antenna Physics (bends back under accel, swings forward under braking!) */
+    {
+        rv_car_reset(&car, inf.start_pos, inf.start_rot);
+        float min_bend_accel = 0.0f, max_bend_brake = -1.0f;
+        for (int f = 0; f < 80; ++f) {
+            rv_car_input_t in; memset(&in, 0, sizeof(in));
+            if (f < 45) in.throttle = 1.0f;
+            else        in.brake    = 1.0f;
+            rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
+            if (f < 45 && car.aerial_bend_z < min_bend_accel) min_bend_accel = car.aerial_bend_z;
+            if (f >= 45 && car.aerial_bend_z > max_bend_brake) max_bend_brake = car.aerial_bend_z;
+        }
+        rv_mat4_t segs[3], tip, axm, spm;
+        bool ok_aer = rv_car_build_aerial_matrices(&car, &params, segs, &tip);
+        bool ok_axl = rv_car_build_axle_matrix(&car, &params, 0, &axm);
+        bool ok_spr = rv_car_build_spring_matrix(&car, &params, 0, &spm);
+        printf("[AERIAL & SUSP] bend_accel=%.3f, bend_brake=%.3f | mats: aer=%d axl=%d spr=%d\n",
+               (double)min_bend_accel, (double)max_bend_brake, ok_aer ? 1 : 0, ok_axl ? 1 : 0, ok_spr ? 1 : 0);
+        CHECK(ok_aer && ok_axl && ok_spr, "RC Bandit aerial, axle and spring visual matrices build cleanly");
+        CHECK(min_bend_accel < -0.05f, "flexible whip antenna bends backward under acceleration");
+        CHECK(max_bend_brake > min_bend_accel + 0.06f, "flexible whip antenna rebounds forward under hard braking");
+    }
+
+    /* 17. v0.5 Test: 2 AI Cars on .fan + .fob Pickups + Car-vs-Car Elastic Collision */
+    {
+        snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.fan", assets);
+        size_t sz_fan = 0, sz_fob = 0;
+        uint8_t *fan_raw = load_file(path, &sz_fan);
+        snprintf(path, sizeof(path), "%s/levels/nhood1/nhood1.fob", assets);
+        uint8_t *fob_raw = load_file(path, &sz_fob);
+        rv_fan_t fan; rv_fob_t fob;
+        CHECK(fan_raw && rv_parse_fan(fan_raw, sz_fan, &arena, &fan), "parse nhood1.fan for AI test");
+        CHECK(fob_raw && rv_parse_fob(fob_raw, sz_fob, &arena, &fob), "parse nhood1.fob for pickup test");
+        free(fan_raw); free(fob_raw);
+
+        rv_car_state_t racers[3];
+        rv_car_params_t rparams[3] = { params, params, params };
+        rv_ai_driver_t ais[2];
+        rv_weapons_world_t ww;
+        rv_weapons_init(&ww, &fob);
+        CHECK(ww.pickup_count == 27, "weapons world loaded 27 .fob pickups");
+
+        float yaw = inf.start_rot * RV_TWO_PI;
+        rv_vec3_t fwd = rv_v3(sinf(yaw), 0.0f, cosf(yaw));
+        rv_vec3_t rgt = rv_v3(cosf(yaw), 0.0f, -sinf(yaw));
+        rv_car_reset(&racers[0], inf.start_pos, inf.start_rot);
+        rv_car_reset(&racers[1], rv_v3_add(inf.start_pos, rv_v3_add(rv_v3_scale(fwd, 105.0f), rv_v3_scale(rgt, -54.0f))), inf.start_rot);
+        rv_car_reset(&racers[2], rv_v3_add(inf.start_pos, rv_v3_add(rv_v3_scale(fwd, 165.0f), rv_v3_scale(rgt,  54.0f))), inf.start_rot);
+        rv_ai_init(&ais[0], &fan, racers[1].pos, -0.16f, 0.94f);
+        rv_ai_init(&ais[1], &fan, racers[2].pos,  0.16f, 0.98f);
+
+        rv_vec3_t ai0_start = racers[1].pos, ai1_start = racers[2].pos;
+        for (int f = 0; f < 240; ++f) {
+            rv_car_input_t in0; memset(&in0, 0, sizeof(in0)); in0.throttle = 0.8f;
+            rv_car_step(&racers[0], &rparams[0], &ncp, &inst_cols, &in0, dt);
+            for (int a = 0; a < 2; ++a) {
+                rv_car_input_t a_in;
+                rv_ai_update(&ais[a], &racers[a + 1], &fan, dt, &a_in);
+                rv_car_step(&racers[a + 1], &rparams[a + 1], &ncp, &inst_cols, &a_in, dt);
+            }
+            for (int a = 0; a < 3; ++a)
+                for (int b = a + 1; b < 3; ++b)
+                    rv_cars_resolve_collision(&racers[a], &rparams[a], &racers[b], &rparams[b]);
+            rv_weapons_update(&ww, racers, rparams, 3, &ncp, dt);
+        }
+        float d0 = rv_v3_len(rv_v3_sub(racers[1].pos, ai0_start));
+        float d1 = rv_v3_len(rv_v3_sub(racers[2].pos, ai1_start));
+        /* Direct elastic collision test between 2 cars colliding head-on */
+        rv_car_state_t ca = racers[0], cb = racers[1];
+        ca.pos = rv_v3(0.0f, 0.0f, 0.0f); ca.vel = rv_v3(0.0f, 0.0f, 600.0f);
+        cb.pos = rv_v3(0.0f, 0.0f, 40.0f); cb.vel = rv_v3(0.0f, 0.0f, 0.0f);
+        bool collided = rv_cars_resolve_collision(&ca, &params, &cb, &params);
+        printf("[2 AI + PICKUPS] AI0 dist=%.0fu (nodes=%d), AI1 dist=%.0fu (nodes=%d), car_hit=%d (cb.vz=%.0f)\n",
+               (double)d0, ais[0].nodes_passed, (double)d1, ais[1].nodes_passed,
+               collided ? 1 : 0, (double)cb.vel.z);
+        CHECK(d0 > 2000.0f && d1 > 2000.0f, "both AI cars drove smoothly >2000u along .fan racing line");
+        CHECK(collided && cb.vel.z > 300.0f, "car-vs-car elastic collision transferred momentum cleanly");
     }
 
     printf("=== PHYSICS TESTS: %d/%d PASSED ===\n", g_run - g_fail, g_run);

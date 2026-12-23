@@ -347,6 +347,22 @@ int main(int argc, char **argv) {
     rv_arena_t arena;
     rv_arena_init(&arena, g_level_mem, sizeof(g_level_mem));
 
+    /* 0. Verify shared MISC/ models (aerial whip, tip, pickup bolt, weapons) inside ISO */
+    {
+        rv_arena_reset(&arena);
+        static const char *MISC_FILES[6] = {
+            "MISC/AERIAL.PRM", "MISC/AERIALT.PRM", "MISC/PICKUP.PRM",
+            "MISC/FIREWORK.PRM", "MISC/WBOMB.PRM", "MISC/STAR.PRM"
+        };
+        for (int i = 0; i < 6; ++i) {
+            size_t msz = 0;
+            uint8_t *mb = read_iso_file(iso_dir, MISC_FILES[i], &arena, &msz);
+            rv_prm_t mp;
+            CHECK(mb && rv_parse_prm(mb, msz, &arena, &mp), "parse ISO MISC/*.PRM");
+        }
+        printf("[ISO-MISC] All 6 shared models (aerial, pickup, firework, wbomb, star) verified!\n");
+    }
+
     /* 1. Verify EVERY car in the ISO parses cleanly (params + body + wheels + R2T texture) */
     for (int c = 0; c < car_count; ++c) {
         const char *cid = cars[c];
@@ -443,13 +459,27 @@ int main(int argc, char **argv) {
         }
         rv_inst_colliders_t inst_cols = { &fin, inst_ncps, inst_mcount };
 
-        /* Parse .taz Track Zones */
+        /* Parse .taz Track Zones, .fan AI nodes & .fob Pickups */
         rv_taz_t taz;
         memset(&taz, 0, sizeof(taz));
         snprintf(rel, sizeof(rel), "LEVELS/%.16s/WORLD.TAZ", tid);
         uint8_t *taz_b = read_iso_file(iso_dir, rel, &arena, &sz);
         if (taz_b) {
             CHECK(rv_parse_taz(taz_b, sz, &arena, &taz), "parse ISO WORLD.TAZ");
+        }
+        rv_fan_t fan;
+        memset(&fan, 0, sizeof(fan));
+        snprintf(rel, sizeof(rel), "LEVELS/%.16s/WORLD.FAN", tid);
+        uint8_t *fan_b = read_iso_file(iso_dir, rel, &arena, &sz);
+        if (fan_b) {
+            CHECK(rv_parse_fan(fan_b, sz, &arena, &fan), "parse ISO WORLD.FAN");
+        }
+        rv_fob_t fob;
+        memset(&fob, 0, sizeof(fob));
+        snprintf(rel, sizeof(rel), "LEVELS/%.16s/WORLD.FOB", tid);
+        uint8_t *fob_b = read_iso_file(iso_dir, rel, &arena, &sz);
+        if (fob_b) {
+            CHECK(rv_parse_fob(fob_b, sz, &arena, &fob), "parse ISO WORLD.FOB");
         }
 
         /* Track pages & optional 6-sided skybox */
@@ -503,11 +533,12 @@ int main(int argc, char **argv) {
         rv_tex_t car_tex;
         memset(&car_tex, 0, sizeof(car_tex));
         CHECK(cb && rv_parse_r2t(cb, sz, &arena, &car_tex), "parse ISO CAR.R2T");
-        vram_tex += (uint32_t)car_tex.width * car_tex.height + 1024u;
+        /* Account for 3 cars in GS VRAM simultaneously (Player + 2 AI rivals = 3x 66KB!) */
+        vram_tex += 3u * ((uint32_t)car_tex.width * car_tex.height + 1024u);
 
         uint32_t vram_total_used = PS2_VRAM_FB_ZB + vram_tex;
         CHECK(arena.used < PS2_LEVEL_ARENA, "fits in 12MB PS2 level arena");
-        CHECK(vram_total_used < PS2_VRAM_TOTAL, "fits in 4MB GS VRAM");
+        CHECK(vram_total_used < PS2_VRAM_TOTAL, "fits in 4MB GS VRAM (with 3 cars!)");
 
         rv_car_state_t car;
         memset(&car, 0, sizeof(car));

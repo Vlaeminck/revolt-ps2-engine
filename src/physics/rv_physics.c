@@ -560,7 +560,9 @@ static void car_substep_6dof(rv_car_state_t *car,
     /* Per-car authentic rigid-body parameters from parameters.txt */
     float mass          = RV_CLAMP(params->mass, 0.70f, 4.50f);
     float inv_mass      = 1.0f / mass;
-    float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f);
+    float turbo_spd_mul = (car->turbo_timer > 0.0f) ? 1.38f : ((car->shield_timer > 0.0f) ? 1.12f : 1.0f);
+    float turbo_acc_mul = (car->turbo_timer > 0.0f) ? 1.52f : ((car->shield_timer > 0.0f) ? 1.15f : 1.0f);
+    float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f) * turbo_spd_mul;
     float max_rev_speed = max_fwd_speed * 0.38f;
     /* Clamp special bonus cars (Panga, Probe UFO, Clockwork have Acc=50.0 in parameters.txt) */
     float acc_stat      = RV_CLAMP((params->acc > 0.5f) ? params->acc : 5.5f, 2.5f, 12.5f);
@@ -574,6 +576,26 @@ static void car_substep_6dof(rv_car_state_t *car,
     float iz = RV_CLAMP(params->inertia.z, 220.0f, 4000.0f);
     rv_vec3_t inv_I = rv_v3(1.0f / ix, 1.0f / iy, 1.0f / iz);
 
+    /* Fuel / Engine Class personality:
+     *   Class 0 (Electric): instant 100% torque from 0 RPM, snappy throttle.
+     *   Class 1 (Glow / Nitro combustion): progressive RPM spool ramp (bogs slightly off line,
+     *            then pulls hard in mid/high range — iconic Pest Control / Cougar / Toyeca feel!). */
+    float cur_fwd_spd = rv_v3_dot(car->vel, car->fwd);
+    float class_torque_mul = 1.0f;
+    if (params->car_class == 1) {
+        float target_rpm = RV_CLAMP(RV_MAX(in->throttle * 0.92f, fabsf(cur_fwd_spd) / RV_MAX(max_fwd_speed, 400.0f)), 0.0f, 1.0f);
+        float spool_rate = (target_rpm > car->glow_rpm)
+            ? RV_CLAMP(params->engine_rate * 0.58f, 1.8f, 5.0f)
+            : 2.1f;
+        car->glow_rpm += (target_rpm - car->glow_rpm) * RV_CLAMP(spool_rate * dt, 0.0f, 1.0f);
+        /* Glow nitro band: softer low-end launch (0.64x), surging to 1.14x at peak RPM! */
+        class_torque_mul = 0.64f + 0.50f * car->glow_rpm;
+    } else {
+        car->glow_rpm = RV_CLAMP(fabsf(cur_fwd_spd) / RV_MAX(max_fwd_speed, 400.0f), 0.0f, 1.0f);
+        /* Electric: instant punch off the line (1.10x low-end, tapering to 0.94x top-end) */
+        class_torque_mul = 1.10f - 0.16f * car->glow_rpm;
+    }
+
     /* Compute front steer ratio & powered wheel count */
     int   powered_total = 0;
     float front_steer_ratio = 0.0f;
@@ -586,7 +608,6 @@ static void car_substep_6dof(rv_car_state_t *car,
     if (front_steer_ratio < 0.05f) front_steer_ratio = 0.40f;
 
     /* Speed-sensitive steering angle response */
-    float cur_fwd_spd = rv_v3_dot(car->vel, car->fwd);
     float spd_steer_damp = 1.0f / (1.0f + fabsf(cur_fwd_spd) * (0.00045f + (1.0f - steer_mod) * 0.00040f));
     float max_steer_rad = RV_CLAMP(0.36f + front_steer_ratio * 0.38f, 0.40f, 0.62f) * spd_steer_damp;
     float target_steer  = in->steer * max_steer_rad;
@@ -596,6 +617,31 @@ static void car_substep_6dof(rv_car_state_t *car,
     /* Force & Torque accumulators for this 240 Hz sub-step */
     rv_vec3_t force_acc  = rv_v3(0.0f, mass * RV_GRAVITY, 0.0f); /* Pure 3D real gravity! */
     rv_vec3_t torque_acc = rv_v3(0.0f, 0.0f, 0.0f);
+
+    /* Animated manual flip (Triangle): smooth physics roll-righting torque in mid-air! */
+    if (car->flip_anim_timer > 0.0f) {
+        car->flip_anim_timer -= dt;
+        if (car->flip_anim_timer < 0.0f) car->flip_anim_timer = 0.0f;
+
+        rv_vec3_t desired_down = rv_v3(0.0f, 1.0f, 0.0f);
+        rv_vec3_t align_axis   = rv_v3_cross(car->down, desired_down);
+
+        if (car->down.y < 0.65f) {
+            /* Drive clean 180-deg roll around car->fwd until past 45 deg of upright */
+            float w_roll = rv_v3_dot(car->ang_vel, car->fwd);
+            float tgt_w  = car->flip_anim_dir * 7.8f;
+            torque_acc   = rv_v3_mad(torque_acc, car->fwd, (tgt_w - w_roll) * iz * 14.0f);
+            /* Damp stray pitch/yaw while rolling cleanly */
+            float w_pitch = rv_v3_dot(car->ang_vel, car->right);
+            float w_yaw   = rv_v3_dot(car->ang_vel, car->down);
+            torque_acc   = rv_v3_mad(torque_acc, car->right, -w_pitch * ix * 8.0f);
+            torque_acc   = rv_v3_mad(torque_acc, car->down,  -w_yaw   * iy * 8.0f);
+        } else {
+            /* Approaching upright: settle smoothly onto all 4 wheels without overshooting */
+            torque_acc = rv_v3_mad(torque_acc, align_axis, iz * 42.0f);
+            torque_acc = rv_v3_mad(torque_acc, car->ang_vel, -iz * 11.0f);
+        }
+    }
 
     /* Aerodynamic downforce along car's local DOWN axis (keeps fast cars planted in pipes & curves!) */
     float spd_sq_norm = RV_CLAMP((cur_fwd_spd * cur_fwd_spd) / (max_fwd_speed * max_fwd_speed), 0.0f, 1.5f);
@@ -691,6 +737,9 @@ static void car_substep_6dof(rv_car_state_t *car,
                 car->wheel_grounded[w] = true;
                 car->wheel_comp[w]     = RV_CLAMP(comp, 0.0f, travel);
                 car->wheel_load[w]     = f_spring;
+                car->wheel_hit_pos[w]  = rv_v3_mad(ray_origin, car->down, hit_t);
+                car->wheel_hit_norm[w] = hn;
+                car->wheel_mat[w]      = hmat;
                 w_hit[w]               = true;
                 w_n[w]                 = hn;
                 w_r_rel[w]             = r_world;
@@ -705,11 +754,13 @@ static void car_substep_6dof(rv_car_state_t *car,
                 car->wheel_grounded[w] = false;
                 car->wheel_comp[w]     = 0.0f;
                 car->wheel_load[w]     = 0.0f;
+                car->wheel_slip[w]     = 0.0f;
             }
         } else {
             car->wheel_grounded[w] = false;
             car->wheel_comp[w]     = 0.0f;
             car->wheel_load[w]     = 0.0f;
+            car->wheel_slip[w]     = 0.0f;
         }
         car->wheel_prev_comp[w] = car->wheel_comp[w];
     }
@@ -735,11 +786,23 @@ static void car_substep_6dof(rv_car_state_t *car,
         avg_n = rv_v3_norm(avg_n);
         car->ground_normal = rv_v3_norm(rv_v3_lerp(car->ground_normal, avg_n, RV_CLAMP(18.0f * dt, 0.0f, 1.0f)));
 
-        /* Powered drive scaling: authentic RC 0->top launch (~1.1-1.5s) with clear Mass differentiation */
+        /* Powered drive scaling: authentic RC 0->top launch with Mass, Class (Elec/Glow) & Turbo */
         float mass_accel_mul = 1.36f / (0.56f + 0.50f * mass);
         float eng_rate_mul   = RV_CLAMP(0.84f + params->engine_rate * 0.032f, 0.85f, 1.32f);
-        float total_drive_accel = (1020.0f + acc_stat * 285.0f) * mass_accel_mul * eng_rate_mul * mode_accel_mul;
+        float total_drive_accel = (1020.0f + acc_stat * 285.0f) * mass_accel_mul * eng_rate_mul *
+                                  mode_accel_mul * class_torque_mul * turbo_acc_mul;
         float inv_powered = (powered_total > 0) ? (1.0f / (float)powered_total) : 0.25f;
+
+        /* Per-car drivetrain & Under/Oversteer personality (e.g. Pest Control RWD tail-happy vs Toyeca 4WD) */
+        bool is_rwd = (params->trans == 2 || (powered_total == 2 && !params->wheels[0].is_powered && params->wheels[2].is_powered));
+        bool is_fwd = (params->trans == 1 || (powered_total == 2 && params->wheels[0].is_powered && !params->wheels[2].is_powered));
+        float lat_car_spd = fabsf(rv_v3_dot(car->vel, car->right));
+        float under_excess = RV_CLAMP((fabsf(cur_fwd_spd) + lat_car_spd * 2.2f - params->under_thresh) /
+                                      RV_MAX(params->under_range, 250.0f), 0.0f, 1.0f);
+        float u_max = RV_CLAMP(params->under_max, 0.20f, 1.0f);
+        /* Lower UnderRear relative to UnderFront means rear axle breaks traction much earlier (Pest Control!) */
+        float rear_loose_bias  = RV_CLAMP(1.15f - (params->under_rear / 2800.0f), 0.15f, 1.0f);
+        float front_loose_bias = RV_CLAMP(1.15f - (params->under_front / 2800.0f), 0.15f, 1.0f);
 
         /* Ensure 2WD cars don't stall on sharp ramp creases when 1 powered wheel briefly unloads */
         float drive_boost = (powered_total == 2 && powered_grounded == 1) ? 1.35f : 1.0f;
@@ -751,6 +814,9 @@ static void car_substep_6dof(rv_car_state_t *car,
 
             float grip_mul = 1.0f, drag_mul = 1.0f;
             material_traction(w_mat[w], &grip_mul, &drag_mul);
+            if (car->oil_spin_timer > 0.0f && car->shield_timer <= 0.0f) {
+                grip_mul *= 0.15f; /* Oil slick kills tire lateral bite! */
+            }
 
             float sfric = (wp->static_friction > 0.1f)  ? wp->static_friction  : 1.60f;
             float kfric = (wp->kinetic_friction > 0.1f) ? wp->kinetic_friction : 1.45f;
@@ -816,17 +882,47 @@ static void car_substep_6dof(rv_car_state_t *car,
                 f_lon -= v_lon * mass * 1.15f * drift_norm * grip_mul;
             }
 
-            /* Per-wheel rolling resistance */
-            float roll_drag = (0.11f + 0.07f * speed_ratio * speed_ratio) * drag_mul;
+            /* Per-wheel rolling resistance (incorporates authentic WHEEL.AxleFriction) */
+            float axle_f = RV_CLAMP(wp->axle_friction, 0.005f, 0.15f);
+            float roll_drag = (0.09f + axle_f * 1.25f + 0.07f * speed_ratio * speed_ratio) * drag_mul;
             f_lon -= v_lon * mass * roll_drag;
 
-            /* 2. Lateral Tire Force (Cornering Grip & Handbrake Drift; Simulation slides more naturally!) */
+            /* 2. Lateral Tire Force (Cornering Grip, Per-Car Under/Oversteer Personality & Drift!) */
             bool rear_drift = (in->handbrake && !wp->is_turnable);
-            float lat_k = (rear_drift ? (0.85f * drift_norm) : (2.75f * grip_norm)) * mode_lat_mul;
+            float personality_mul = 1.0f;
+            if (!wp->is_turnable) {
+                /* Rear axle oversteer personality: RWD + high UnderMax + low UnderRear (Pest Control!)
+                 * steps the tail out smoothly under cornering throttle! */
+                float rwd_gas = (is_rwd && wp->is_powered) ? (0.45f + 0.55f * in->throttle) : 0.30f;
+                float rear_drop = under_excess * u_max * rear_loose_bias * rwd_gas * (is_rwd ? 0.54f : 0.22f);
+                personality_mul = RV_CLAMP(1.0f - rear_drop, 0.40f, 1.05f);
+            } else {
+                /* Front axle understeer personality: FWD pushes slightly wider on full throttle */
+                float fwd_gas = (is_fwd && wp->is_powered) ? (0.40f + 0.60f * in->throttle) : 0.20f;
+                float front_drop = under_excess * u_max * front_loose_bias * fwd_gas * (is_fwd ? 0.30f : 0.14f);
+                personality_mul = RV_CLAMP(1.0f - front_drop, 0.58f, 1.05f);
+            }
+
+            float lat_k = (rear_drift ? (0.85f * drift_norm) : (2.75f * grip_norm * personality_mul)) * mode_lat_mul;
             float f_lat = -v_lat * mass * lat_k * grip_mul * load_grip;
             /* Friction circle cap prevents unrealistic lateral impulses on sudden spikes */
-            float max_lat_f = mass * (is_sim ? 960.0f : 1260.0f) * grip_norm * grip_mul * load_grip;
+            float max_lat_f = mass * (is_sim ? 960.0f : 1260.0f) * grip_norm * personality_mul * grip_mul * load_grip;
             f_lat = RV_CLAMP(f_lat, -max_lat_f, max_lat_f);
+
+            /* Compute live per-wheel skidmark intensity [0..1]:
+             * - Subtle marks on brisk cornering (depends on lateral force / steer load)
+             * - Strong marks on hard braking, handbrake drift, RWD power-oversteer, or oil slick! */
+            float slip_lat   = RV_CLAMP((fabsf(v_lat) - 95.0f) / 310.0f, 0.0f, 1.0f);
+            float slip_steer = (fabsf(in->steer) > 0.25f && fabsf(v_lon) > 260.0f)
+                               ? RV_CLAMP((fabsf(in->steer) * fabsf(v_lon) / 1450.0f) * (1.25f - personality_mul), 0.0f, 0.55f)
+                               : 0.0f;
+            float slip_brk   = (in->brake > 0.35f && v_lon > 190.0f)
+                               ? RV_CLAMP(in->brake * (v_lon / 680.0f), 0.25f, 0.90f)
+                               : 0.0f;
+            float slip_hb    = (rear_drift && fabsf(v_lon) > 120.0f) ? 0.85f : 0.0f;
+            float slip_oil   = (car->oil_spin_timer > 0.0f && fabsf(v_lon) > 80.0f) ? 0.95f : 0.0f;
+            float w_slip     = RV_MAX(RV_MAX(slip_lat, slip_steer), RV_MAX(slip_brk, RV_MAX(slip_hb, slip_oil)));
+            car->wheel_slip[w] = RV_CLAMP(w_slip, 0.0f, 1.0f);
 
             rv_vec3_t f_tire = rv_v3_add(rv_v3_scale(w_fwd, f_lon), rv_v3_scale(w_right, f_lat));
             force_acc = rv_v3_add(force_acc, f_tire);
@@ -835,6 +931,11 @@ static void car_substep_6dof(rv_car_state_t *car,
             float vert_remove = 1.0f - mode_roll_lever;
             rv_vec3_t r_tire = rv_v3_sub(w_r_rel[w], rv_v3_scale(car->down, rv_v3_dot(w_r_rel[w], car->down) * vert_remove));
             torque_acc = rv_v3_add(torque_acc, rv_v3_cross(r_tire, f_tire));
+        }
+
+        /* Oil slick induces a lively spinout yaw torque */
+        if (car->oil_spin_timer > 0.0f && car->shield_timer <= 0.0f) {
+            torque_acc = rv_v3_mad(torque_acc, car->down, iy * 12.0f);
         }
 
         /* Ground angular stabilization: Arcade adds firmer yaw stability; Simulation leaves raw oversteer */
@@ -939,22 +1040,107 @@ void rv_car_step(rv_car_state_t *car,
     }
 
     if (in->flip_car) {
-        /* Manual Flip: if upside-down or rolled on side, flip cleanly upright IN PLACE!
-         * If already upright (e.g. wedged in a corner), recover cleanly onto last safe_pos. */
-        if (car->down.y < 0.45f) {
-            float cur_yaw = atan2f(car->fwd.x, car->fwd.z);
-            rv_vec3_t flip_pos = rv_v3(car->pos.x, car->pos.y - 26.0f, car->pos.z);
-            rv_car_reset(car, flip_pos, cur_yaw / RV_TWO_PI);
+        /* Animated Manual Flip (Triangle):
+         * If rolled or upside-down, trigger a physics-driven hop + smooth roll-righting flip
+         * scaled by car Mass & Inertia! If already upright (wedged), hop cleanly to safe_pos. */
+        if (car->down.y < 0.55f) {
+            if (car->flip_anim_timer <= 0.05f) {
+                float mass = RV_CLAMP(params->mass, 0.70f, 4.50f);
+                car->flip_anim_timer = 0.62f;
+                car->flip_anim_dir   = (car->right.y >= 0.0f) ? -1.0f : 1.0f;
+                /* Hop upward scaled by mass so light cars jump snappier than heavy trucks */
+                float hop_v = RV_CLAMP(720.0f / powf(mass, 0.25f), 540.0f, 740.0f);
+                car->vel.x *= 0.35f;
+                car->vel.z *= 0.35f;
+                car->vel.y  = -hop_v;
+                car->pos.y -= 10.0f;
+                /* Initial roll kick around longitudinal axis */
+                car->ang_vel = rv_v3_scale(car->fwd, car->flip_anim_dir * 7.6f);
+            }
         } else {
             rv_car_reset(car, car->safe_pos, car->safe_yaw / RV_TWO_PI);
+            return;
         }
-        return;
     }
 
+    /* Tick active power-up timers */
+    if (car->turbo_timer > 0.0f) {
+        car->turbo_timer -= dt;
+        if (car->turbo_timer < 0.0f) car->turbo_timer = 0.0f;
+    }
+    if (car->oil_spin_timer > 0.0f) {
+        car->oil_spin_timer -= dt;
+        if (car->oil_spin_timer < 0.0f) car->oil_spin_timer = 0.0f;
+    }
+    if (car->shield_timer > 0.0f) {
+        car->shield_timer -= dt;
+        if (car->shield_timer < 0.0f) car->shield_timer = 0.0f;
+    }
+
+    rv_vec3_t vel_before = car->vel;
     car->collision_impulse = 0.0f;
     float sub_dt = dt * (1.0f / (float)RV_PHYS_SUBSTEPS);
     for (int s = 0; s < RV_PHYS_SUBSTEPS; ++s) {
         car_substep_6dof(car, params, ncp, inst_cols, in, sub_dt);
+    }
+
+    /* Update spinner animation (Sarge radar, Clockwork wind-up key) */
+    if (params->spinner_model >= 0 && fabsf(params->spinner_ang_vel) > 1e-4f) {
+        car->spinner_angle += params->spinner_ang_vel * RV_TWO_PI * dt;
+        if (car->spinner_angle > RV_TWO_PI)  car->spinner_angle -= RV_TWO_PI;
+        if (car->spinner_angle < -RV_TWO_PI) car->spinner_angle += RV_TWO_PI;
+    }
+
+    /* Update flexible RC whip antenna pendulum-spring from real chassis acceleration + air drag! */
+    if (params->has_aerial) {
+        rv_vec3_t acc_w = rv_v3_scale(rv_v3_sub(car->vel, vel_before), 1.0f / dt);
+        float ax_local = rv_v3_dot(acc_w, car->right);
+        float az_local = rv_v3_dot(acc_w, car->fwd);
+        float vx_local = rv_v3_dot(car->vel, car->right);
+        float vz_local = rv_v3_dot(car->vel, car->fwd);
+
+        /* Inertial lag opposite to acceleration + air wind resistance */
+        float k_aer = RV_CLAMP(params->aerial_stiffness * 0.075f, 60.0f, 240.0f);
+        float c_aer = RV_CLAMP(params->aerial_damping * 1.45f, 4.0f, 18.0f);
+        float drive_x = -ax_local * 0.011f - vx_local * 0.030f;
+        float drive_z = -az_local * 0.012f - vz_local * 0.036f;
+
+        car->aerial_vel_x += (drive_x - k_aer * car->aerial_bend_x - c_aer * car->aerial_vel_x) * dt;
+        car->aerial_vel_z += (drive_z - k_aer * car->aerial_bend_z - c_aer * car->aerial_vel_z) * dt;
+        car->aerial_bend_x = RV_CLAMP(car->aerial_bend_x + car->aerial_vel_x * dt, -0.78f, 0.78f);
+        car->aerial_bend_z = RV_CLAMP(car->aerial_bend_z + car->aerial_vel_z * dt, -0.82f, 0.82f);
+    }
+    car->prev_vel = car->vel;
+}
+
+void rv_car_apply_impulse(rv_car_state_t *car,
+                          const rv_car_params_t *params,
+                          rv_vec3_t impulse_world,
+                          rv_vec3_t hit_offset_world) {
+    if (!car || !params) return;
+    float mass     = RV_CLAMP(params->mass, 0.70f, 4.50f);
+    float inv_mass = 1.0f / mass;
+    float ix       = RV_CLAMP(params->inertia.x, 400.0f, 6000.0f);
+    float iy       = RV_CLAMP(params->inertia.y, 500.0f, 7000.0f);
+    float iz       = RV_CLAMP(params->inertia.z, 220.0f, 4000.0f);
+    rv_vec3_t inv_I = rv_v3(1.0f / ix, 1.0f / iy, 1.0f / iz);
+
+    /* Linear velocity change: dv = J / m (heavy cars move much less!) */
+    car->vel = rv_v3_mad(car->vel, impulse_world, inv_mass);
+
+    /* Angular velocity change: dw = R * I^-1 * R^T * (r x J) */
+    rv_vec3_t r_x_j = rv_v3_cross(hit_offset_world, impulse_world);
+    rv_vec3_t dw    = apply_inv_inertia_world(car, inv_I, r_x_j);
+    car->ang_vel    = rv_v3_add(car->ang_vel, dw);
+
+    float w_mag = rv_v3_len(car->ang_vel);
+    if (w_mag > 14.0f) {
+        car->ang_vel = rv_v3_scale(car->ang_vel, 14.0f / w_mag);
+    }
+
+    float imp_mag = rv_v3_len(impulse_world) * inv_mass;
+    if (imp_mag > car->collision_impulse) {
+        car->collision_impulse = imp_mag;
     }
 }
 
@@ -965,6 +1151,23 @@ void rv_car_build_body_matrix(const rv_car_state_t *car, rv_mat4_t *out) {
     out->m[2][0] = car->right.z; out->m[2][1] = car->down.z; out->m[2][2] = car->fwd.z; out->m[2][3] = car->pos.z;
 }
 
+static rv_vec3_t car_local_to_world(const rv_car_state_t *car, rv_vec3_t lp) {
+    return rv_v3(
+        car->pos.x + car->right.x * lp.x + car->down.x * lp.y + car->fwd.x * lp.z,
+        car->pos.y + car->right.y * lp.x + car->down.y * lp.y + car->fwd.y * lp.z,
+        car->pos.z + car->right.z * lp.x + car->down.z * lp.y + car->fwd.z * lp.z
+    );
+}
+
+static rv_vec3_t wheel_hub_local(const rv_car_state_t *car, const rv_car_params_t *params, int w) {
+    const rv_wheel_param_t *wp = &params->wheels[w];
+    return rv_v3(
+        wp->offset1.x + wp->offset2.x,
+        wp->offset1.y + wp->offset2.y - car->wheel_comp[w] * 0.65f,
+        wp->offset1.z + wp->offset2.z
+    );
+}
+
 void rv_car_build_wheel_matrix(const rv_car_state_t *car,
                                const rv_car_params_t *params,
                                int wheel_idx,
@@ -972,19 +1175,181 @@ void rv_car_build_wheel_matrix(const rv_car_state_t *car,
     rv_mat4_t body_m, local_t, steer_m, spin_m, tmp1, tmp2;
     rv_car_build_body_matrix(car, &body_m);
 
-    const rv_wheel_param_t *wp = &params->wheels[wheel_idx];
-    float ox = wp->offset1.x + wp->offset2.x;
-    float oy = wp->offset1.y + wp->offset2.y - car->wheel_comp[wheel_idx] * 0.65f;
-    float oz = wp->offset1.z + wp->offset2.z;
-
-    rv_mat4_translate(&local_t, ox, oy, oz);
-    float steer = wp->is_turnable ? car->steer_angle : 0.0f;
+    rv_vec3_t hub = wheel_hub_local(car, params, wheel_idx);
+    rv_mat4_translate(&local_t, hub.x, hub.y, hub.z);
+    float steer = params->wheels[wheel_idx].is_turnable ? car->steer_angle : 0.0f;
     rv_mat4_rot_y(&steer_m, steer);
     rv_mat4_rot_x(&spin_m, car->wheel_spin);
 
     rv_mat4_mul(&tmp1, &steer_m, &spin_m);
     rv_mat4_mul(&tmp2, &local_t, &tmp1);
     rv_mat4_mul(out, &body_m, &tmp2);
+}
+
+/* Axle PRM extends along +Z from 0 to axle_length: connect AXLE.Offset -> live wheel hub */
+bool rv_car_build_axle_matrix(const rv_car_state_t *car,
+                              const rv_car_params_t *params,
+                              int wheel_idx,
+                              rv_mat4_t *out) {
+    if (!car || !params || !out || wheel_idx < 0 || wheel_idx >= 4) return false;
+    if (params->axle_model[wheel_idx] < 0) return false;
+
+    rv_vec3_t p0 = car_local_to_world(car, params->axle_offset[wheel_idx]);
+    rv_vec3_t p1 = car_local_to_world(car, wheel_hub_local(car, params, wheel_idx));
+    rv_vec3_t diff = rv_v3_sub(p1, p0);
+    float dist = rv_v3_len(diff);
+    if (dist < 1.0f) return false;
+
+    float ref_len = (params->axle_length[wheel_idx] > 1.0f) ? params->axle_length[wheel_idx] : 12.0f;
+    float scale_z = dist / ref_len;
+    rv_vec3_t ax_z = rv_v3_scale(diff, 1.0f / dist);
+    rv_vec3_t ax_x = rv_v3_cross(car->down, ax_z);
+    if (rv_v3_len_sq(ax_x) < 1e-5f) ax_x = car->fwd;
+    ax_x = rv_v3_norm(ax_x);
+    rv_vec3_t ax_y = rv_v3_norm(rv_v3_cross(ax_z, ax_x));
+
+    rv_mat4_identity(out);
+    out->m[0][0] = ax_x.x; out->m[0][1] = ax_y.x; out->m[0][2] = ax_z.x * scale_z; out->m[0][3] = p0.x;
+    out->m[1][0] = ax_x.y; out->m[1][1] = ax_y.y; out->m[1][2] = ax_z.y * scale_z; out->m[1][3] = p0.y;
+    out->m[2][0] = ax_x.z; out->m[2][1] = ax_y.z; out->m[2][2] = ax_z.z * scale_z; out->m[2][3] = p0.z;
+    return true;
+}
+
+/* Spring PRM extends along +Y from 0 to spring_length: connect SPRING.Offset -> live wheel hub */
+bool rv_car_build_spring_matrix(const rv_car_state_t *car,
+                                const rv_car_params_t *params,
+                                int wheel_idx,
+                                rv_mat4_t *out) {
+    if (!car || !params || !out || wheel_idx < 0 || wheel_idx >= 4) return false;
+    if (params->spring_model[wheel_idx] < 0) return false;
+
+    rv_vec3_t p0 = car_local_to_world(car, params->spring_offset[wheel_idx]);
+    rv_vec3_t p1 = car_local_to_world(car, wheel_hub_local(car, params, wheel_idx));
+    rv_vec3_t diff = rv_v3_sub(p1, p0);
+    float dist = rv_v3_len(diff);
+    if (dist < 1.0f) return false;
+
+    float ref_len = (params->spring_length[wheel_idx] > 1.0f) ? params->spring_length[wheel_idx] : 16.0f;
+    float scale_y = dist / ref_len;
+    rv_vec3_t ax_y = rv_v3_scale(diff, 1.0f / dist);
+    rv_vec3_t ax_x = rv_v3_cross(ax_y, car->fwd);
+    if (rv_v3_len_sq(ax_x) < 1e-5f) ax_x = car->right;
+    ax_x = rv_v3_norm(ax_x);
+    rv_vec3_t ax_z = rv_v3_norm(rv_v3_cross(ax_x, ax_y));
+
+    rv_mat4_identity(out);
+    out->m[0][0] = ax_x.x; out->m[0][1] = ax_y.x * scale_y; out->m[0][2] = ax_z.x; out->m[0][3] = p0.x;
+    out->m[1][0] = ax_x.y; out->m[1][1] = ax_y.y * scale_y; out->m[1][2] = ax_z.y; out->m[1][3] = p0.y;
+    out->m[2][0] = ax_x.z; out->m[2][1] = ax_y.z * scale_y; out->m[2][2] = ax_z.z; out->m[2][3] = p0.z;
+    return true;
+}
+
+/* Pin PRM extends along -Y from 0 to -15: connect live wheel hub upward toward SPRING.Offset */
+bool rv_car_build_pin_matrix(const rv_car_state_t *car,
+                             const rv_car_params_t *params,
+                             int wheel_idx,
+                             rv_mat4_t *out) {
+    if (!car || !params || !out || wheel_idx < 0 || wheel_idx >= 4) return false;
+    if (params->pin_model[wheel_idx] < 0) return false;
+
+    rv_vec3_t hub = wheel_hub_local(car, params, wheel_idx);
+    rv_vec3_t p_bot = car_local_to_world(car, rv_v3_add(hub, params->pin_offset[wheel_idx]));
+    rv_vec3_t top_local = (params->spring_model[wheel_idx] >= 0)
+        ? params->spring_offset[wheel_idx]
+        : rv_v3(hub.x, hub.y - 14.0f, hub.z);
+    rv_vec3_t p_top = car_local_to_world(car, top_local);
+    rv_vec3_t diff = rv_v3_sub(p_bot, p_top); /* +Y points from top -> bot */
+    float dist = rv_v3_len(diff);
+    if (dist < 1.0f) return false;
+
+    float scale_y = RV_CLAMP(dist / 15.0f, 0.35f, 1.8f);
+    rv_vec3_t ax_y = rv_v3_scale(diff, 1.0f / dist);
+    rv_vec3_t ax_x = rv_v3_cross(ax_y, car->fwd);
+    if (rv_v3_len_sq(ax_x) < 1e-5f) ax_x = car->right;
+    ax_x = rv_v3_norm(ax_x);
+    rv_vec3_t ax_z = rv_v3_norm(rv_v3_cross(ax_x, ax_y));
+
+    rv_mat4_identity(out);
+    out->m[0][0] = ax_x.x; out->m[0][1] = ax_y.x * scale_y; out->m[0][2] = ax_z.x; out->m[0][3] = p_bot.x;
+    out->m[1][0] = ax_x.y; out->m[1][1] = ax_y.y * scale_y; out->m[1][2] = ax_z.y; out->m[1][3] = p_bot.y;
+    out->m[2][0] = ax_x.z; out->m[2][1] = ax_y.z * scale_y; out->m[2][2] = ax_z.z; out->m[2][3] = p_bot.z;
+    return true;
+}
+
+/* Spinner PRM (Sarge radar, Panga head, Clockwork wind-up key) */
+bool rv_car_build_spinner_matrix(const rv_car_state_t *car,
+                                 const rv_car_params_t *params,
+                                 rv_mat4_t *out) {
+    if (!car || !params || !out || params->spinner_model < 0) return false;
+    rv_mat4_t body_m, local_t, spin_m, tmp;
+    rv_car_build_body_matrix(car, &body_m);
+    rv_mat4_translate(&local_t, params->spinner_offset.x, params->spinner_offset.y, params->spinner_offset.z);
+    if (fabsf(params->spinner_axis.z) > 0.5f) {
+        rv_mat4_rot_z(&spin_m, car->spinner_angle);
+    } else if (fabsf(params->spinner_axis.x) > 0.5f) {
+        rv_mat4_rot_x(&spin_m, car->spinner_angle);
+    } else {
+        rv_mat4_rot_y(&spin_m, car->spinner_angle);
+    }
+    rv_mat4_mul(&tmp, &local_t, &spin_m);
+    rv_mat4_mul(out, &body_m, &tmp);
+    return true;
+}
+
+/* Flexible 3-segment RC whip antenna (Aerial.m extends along -Y [0..-1]; Aerialt.m is tip cap!) */
+bool rv_car_build_aerial_matrices(const rv_car_state_t *car,
+                                  const rv_car_params_t *params,
+                                  rv_mat4_t seg_out[3],
+                                  rv_mat4_t *tip_out) {
+    if (!car || !params || !params->has_aerial) return false;
+
+    float seg_len = RV_CLAMP(params->aerial_length * 0.85f, 8.0f, 26.0f);
+    rv_vec3_t base_dir = rv_v3_norm(params->aerial_dir);
+    if (rv_v3_len_sq(base_dir) < 1e-4f) base_dir = rv_v3(0.0f, -1.0f, 0.0f);
+
+    /* Quadratic flex profile across the 3 whip sections */
+    static const float BEND_W[3] = { 0.18f, 0.55f, 1.00f };
+    rv_vec3_t pts[4];
+    pts[0] = car_local_to_world(car, params->aerial_offset);
+
+    for (int s = 0; s < 3; ++s) {
+        rv_vec3_t ldir = rv_v3(
+            base_dir.x + car->aerial_bend_x * BEND_W[s],
+            base_dir.y,
+            base_dir.z + car->aerial_bend_z * BEND_W[s]
+        );
+        ldir = rv_v3_norm(ldir);
+        rv_vec3_t wdir = rv_v3(
+            car->right.x * ldir.x + car->down.x * ldir.y + car->fwd.x * ldir.z,
+            car->right.y * ldir.x + car->down.y * ldir.y + car->fwd.y * ldir.z,
+            car->right.z * ldir.x + car->down.z * ldir.y + car->fwd.z * ldir.z
+        );
+        pts[s + 1] = rv_v3_mad(pts[s], wdir, seg_len);
+
+        /* Aerial.m runs from Y=0 to Y=-1, so local +Y = -wdir * seg_len */
+        rv_vec3_t ax_y = rv_v3_scale(wdir, -1.0f);
+        rv_vec3_t ax_x = rv_v3_cross(ax_y, car->fwd);
+        if (rv_v3_len_sq(ax_x) < 1e-5f) ax_x = car->right;
+        ax_x = rv_v3_norm(ax_x);
+        rv_vec3_t ax_z = rv_v3_norm(rv_v3_cross(ax_x, ax_y));
+
+        /* Tapered slender RC whip (crisp at 640x448 without looking chunky) */
+        float thick = 1.15f - 0.18f * (float)s;
+        rv_mat4_t *m = &seg_out[s];
+        rv_mat4_identity(m);
+        m->m[0][0] = ax_x.x * thick; m->m[0][1] = ax_y.x * seg_len; m->m[0][2] = ax_z.x * thick; m->m[0][3] = pts[s].x;
+        m->m[1][0] = ax_x.y * thick; m->m[1][1] = ax_y.y * seg_len; m->m[1][2] = ax_z.y * thick; m->m[1][3] = pts[s].y;
+        m->m[2][0] = ax_x.z * thick; m->m[2][1] = ax_y.z * seg_len; m->m[2][2] = ax_z.z * thick; m->m[2][3] = pts[s].z;
+
+        if (s == 2 && tip_out) {
+            float tip_s = 2.4f;
+            rv_mat4_identity(tip_out);
+            tip_out->m[0][0] = ax_x.x * tip_s; tip_out->m[0][1] = ax_y.x * tip_s; tip_out->m[0][2] = ax_z.x * tip_s; tip_out->m[0][3] = pts[3].x;
+            tip_out->m[1][0] = ax_x.y * tip_s; tip_out->m[1][1] = ax_y.y * tip_s; tip_out->m[1][2] = ax_z.y * tip_s; tip_out->m[1][3] = pts[3].y;
+            tip_out->m[2][0] = ax_x.z * tip_s; tip_out->m[2][1] = ax_y.z * tip_s; tip_out->m[2][2] = ax_z.z * tip_s; tip_out->m[2][3] = pts[3].z;
+        }
+    }
+    return true;
 }
 
 static bool point_blocked_by_wall(const rv_ncp_t *ncp, rv_vec3_t pt, float r) {

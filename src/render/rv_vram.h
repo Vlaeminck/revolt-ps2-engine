@@ -4,9 +4,11 @@
 #include "common/rv_types.h"
 #include "formats/rv_formats.h"
 
-#define RV_MAX_TPAGES   24
-#define RV_TPAGE_CAR    14
-#define RV_TPAGE_SKY_FT 16
+#define RV_MAX_TPAGES    24
+#define RV_TPAGE_CAR_AI0 12
+#define RV_TPAGE_CAR_AI1 13
+#define RV_TPAGE_CAR     14
+#define RV_TPAGE_SKY_FT  16
 #define RV_TPAGE_SKY_BK 17
 #define RV_TPAGE_SKY_LT 18
 #define RV_TPAGE_SKY_RT 19

@@ -160,11 +160,12 @@ static int clip_poly_frustum(const rv_clip_vtx_t *in, int in_n, rv_clip_vtx_t *o
     return n;
 }
 
-static void emit_projected_tri(const rv_clip_vtx_t *v0,
-                               const rv_clip_vtx_t *v1,
-                               const rv_clip_vtx_t *v2,
-                               int tpage,
-                               bool double_sided) {
+static void emit_projected_tri_bias(const rv_clip_vtx_t *v0,
+                                    const rv_clip_vtx_t *v1,
+                                    const rv_clip_vtx_t *v2,
+                                    int tpage,
+                                    bool double_sided,
+                                    int z_bias) {
     float q0 = 1.0f / v0->z;
     float q1 = 1.0f / v1->z;
     float q2 = 1.0f / v2->z;
@@ -192,10 +193,10 @@ static void emit_projected_tri(const rv_clip_vtx_t *v0,
         }
     }
 
-    /* 24-bit hyperbolic GS Z (higher = closer to camera) */
-    int iz0 = (int)(g_z_near * q0 * 16777000.0f);
-    int iz1 = (int)(g_z_near * q1 * 16777000.0f);
-    int iz2 = (int)(g_z_near * q2 * 16777000.0f);
+    /* 24-bit hyperbolic GS Z (higher = closer to camera) + optional decal bias */
+    int iz0 = (int)(g_z_near * q0 * 16777000.0f) + z_bias;
+    int iz1 = (int)(g_z_near * q1 * 16777000.0f) + z_bias;
+    int iz2 = (int)(g_z_near * q2 * 16777000.0f) + z_bias;
     iz0 = RV_CLAMP(iz0, 16, 16777000);
     iz1 = RV_CLAMP(iz1, 16, 16777000);
     iz2 = RV_CLAMP(iz2, 16, 16777000);
@@ -237,6 +238,14 @@ static void emit_projected_tri(const rv_clip_vtx_t *v0,
     g_stats.tris_submitted++;
 }
 
+static void emit_projected_tri(const rv_clip_vtx_t *v0,
+                               const rv_clip_vtx_t *v1,
+                               const rv_clip_vtx_t *v2,
+                               int tpage,
+                               bool double_sided) {
+    emit_projected_tri_bias(v0, v1, v2, tpage, double_sided, 0);
+}
+
 static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int forced_tpage) {
     if (!mesh || mesh->poly_count <= 0 || mesh->vert_count <= 0) return;
 
@@ -258,7 +267,8 @@ static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int
         const rv_poly_t *poly = &mesh->polys[p];
         int vc = (poly->type & RV_POLY_QUAD) ? 4 : 3;
         bool dbl = (poly->type & RV_POLY_DOUBLE_SIDED) != 0;
-        int tpage = (forced_tpage >= 0) ? forced_tpage : (int)poly->tpage;
+        int tpage = (forced_tpage == RV_TPAGE_UNTEXTURED) ? RV_TPAGE_UNTEXTURED
+                  : ((forced_tpage >= 0) ? forced_tpage : (int)poly->tpage);
 
         int behind = 0;
         int beyond = 0;
@@ -409,6 +419,31 @@ void rv_render_mesh_transformed(const rv_mesh_t *mesh, const rv_mat4_t *model_mt
     rv_mat4_t mv;
     rv_mat4_mul(&mv, &g_view, model_mtx);
     render_mesh_internal(mesh, &mv, forced_tpage);
+}
+
+void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t p3, uint32_t rgba) {
+    rv_vec3_t pts[4] = { p0, p1, p2, p3 };
+    rv_clip_vtx_t pin[4], pout[12];
+    float cr = (float)(rgba & 0xFFu);
+    float cg = (float)((rgba >> 8) & 0xFFu);
+    float cb = (float)((rgba >> 16) & 0xFFu);
+    float ca = (float)((rgba >> 24) & 0xFFu);
+
+    int behind = 0, beyond = 0;
+    for (int k = 0; k < 4; ++k) {
+        rv_vec3_t vp = rv_mat4_mul_point(&g_view, pts[k]);
+        if (vp.z < g_z_near) behind++;
+        if (vp.z > g_z_far)  beyond++;
+        pin[k].x = vp.x; pin[k].y = vp.y; pin[k].z = vp.z;
+        pin[k].u = 0.0f; pin[k].v = 0.0f;
+        pin[k].r = cr;   pin[k].g = cg;   pin[k].b = cb;   pin[k].a = ca;
+    }
+    if (behind == 4 || beyond == 4) return;
+
+    int on = clip_poly_frustum(pin, 4, pout);
+    for (int k = 1; k + 1 < on; ++k) {
+        emit_projected_tri_bias(&pout[0], &pout[k], &pout[k + 1], RV_TPAGE_UNTEXTURED, true, 1600);
+    }
 }
 
 const rv_render_stats_t *rv_render_get_stats(void) {

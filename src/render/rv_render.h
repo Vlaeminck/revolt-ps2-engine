@@ -20,10 +20,15 @@ typedef struct {
     uint32_t tris_clipped;
 } rv_render_stats_t;
 
+/* Special forced_tpage values for rv_render_mesh_transformed() */
+#define RV_TPAGE_USE_MESH   (-1)
+#define RV_TPAGE_UNTEXTURED (-2)
+
 void rv_render_begin(const rv_camera_t *cam);
 void rv_render_skybox(const rv_camera_t *cam);
 void rv_render_world(const rv_world_t *world);
 void rv_render_mesh_transformed(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx, int forced_tpage);
+void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t p3, uint32_t rgba);
 bool rv_render_sphere_visible(rv_vec3_t center_world, float radius);
 void rv_render_flush(void);
 

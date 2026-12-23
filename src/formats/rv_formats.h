@@ -139,6 +139,9 @@ typedef struct {
     float     radius;
     float     mass;
     float     max_pos;
+    float     skid_width;
+    float     toe_in;
+    float     axle_friction;
     float     grip;
     float     static_friction;
     float     kinetic_friction;
@@ -148,6 +151,8 @@ typedef struct {
     char             name[64];
     char             models[19][64];
     char             tpage_path[64];
+    int              car_class;  /* 0 = Electric, 1 = Glow/Combustion, 2 = Special */
+    int              rating;     /* 0..4 (Rookie..Pro) */
     float            top_end;
     float            acc;
     int              trans;      /* 0 = 4WD, 1 = FWD, 2 = RWD (hint; IsPowered is authoritative) */
@@ -164,10 +169,39 @@ typedef struct {
     float            resistance;
     float            ang_res;              /* Base angular air damping */
     float            res_mod;              /* Airborne angular damping scale */
+    /* Per-car handling personality (AI/Understeer/Oversteer parameters) */
+    float            under_thresh;
+    float            under_range;
+    float            under_front;
+    float            under_rear;
+    float            under_max;
+    float            over_max;
+    /* Suspension visual & physical spring params */
+    int              spring_model[4];
+    rv_vec3_t        spring_offset[4];
     float            spring_length[4];
     float            spring_stiffness[4];
     float            spring_damping[4];
     float            spring_restitution[4];
+    /* Visual pin, axle, spinner & flexible RC aerial params */
+    int              pin_model[4];
+    rv_vec3_t        pin_offset[4];
+    float            pin_length[4];
+    int              axle_model[4];
+    rv_vec3_t        axle_offset[4];
+    float            axle_length[4];
+    int              spinner_model;
+    rv_vec3_t        spinner_offset;
+    rv_vec3_t        spinner_axis;
+    float            spinner_ang_vel;
+    bool             has_aerial;
+    int              aerial_sec_model;
+    int              aerial_top_model;
+    rv_vec3_t        aerial_offset;
+    rv_vec3_t        aerial_dir;
+    float            aerial_length;
+    float            aerial_stiffness;
+    float            aerial_damping;
     rv_wheel_param_t wheels[4];
 } rv_car_params_t;
 
@@ -225,6 +259,46 @@ typedef struct {
     rv_taz_zone_t *zones;
 } rv_taz_t;
 
+/* ---- AI Racing Nodes (.fan) ---- */
+typedef struct {
+    int32_t   priority;
+    float     start_dist;
+    float     racing_line;
+    float     overtake_line;
+    int32_t   flags;
+    int32_t   racing_speed;
+    int32_t   prev_link[2];
+    int32_t   next_link[2];
+    rv_vec3_t red_pos;    /* Left road edge */
+    rv_vec3_t green_pos;  /* Right road edge */
+    rv_vec3_t center_pos; /* Precomputed lerp(red_pos, green_pos, racing_line) */
+    float     width;      /* Road width between red_pos and green_pos */
+} rv_fan_node_t;
+
+typedef struct {
+    int16_t        count;
+    int16_t        start_node;
+    float          total_dist;
+    rv_fan_node_t *nodes;
+} rv_fan_t;
+
+/* ---- Track Objects & Pickups (.fob) ---- */
+#define RV_FOB_PICKUP 30
+
+typedef struct {
+    int32_t   object_id;
+    int32_t   flags[4];
+    rv_vec3_t pos;
+    rv_vec3_t dir_up;
+    rv_vec3_t dir_fwd;
+} rv_fob_item_t;
+
+typedef struct {
+    int32_t        count;
+    rv_fob_item_t *items;
+    int32_t        pickup_count;
+} rv_fob_t;
+
 /* ---- Public clean-room parser APIs ---- */
 bool rv_parse_world(const uint8_t *data, size_t size, rv_arena_t *arena, rv_world_t *out);
 bool rv_parse_prm(const uint8_t *data, size_t size, rv_arena_t *arena, rv_prm_t *out);
@@ -234,6 +308,9 @@ const rv_ncp_cell_t *rv_ncp_get_cell(const rv_ncp_t *ncp, float x, float z);
 bool rv_parse_fin(const uint8_t *data, size_t size, rv_arena_t *arena, rv_fin_t *out);
 bool rv_parse_taz(const uint8_t *data, size_t size, rv_arena_t *arena, rv_taz_t *out);
 int32_t rv_taz_find_zone(const rv_taz_t *taz, rv_vec3_t p);
+
+bool rv_parse_fan(const uint8_t *data, size_t size, rv_arena_t *arena, rv_fan_t *out);
+bool rv_parse_fob(const uint8_t *data, size_t size, rv_arena_t *arena, rv_fob_t *out);
 
 bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out);
 bool rv_parse_track_inf(const char *text, size_t size, rv_track_inf_t *out);

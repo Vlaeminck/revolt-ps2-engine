@@ -39,12 +39,15 @@ FORMAT_SRCS := \
 	src/formats/prm_mesh.c \
 	src/formats/ncp_collision.c \
 	src/formats/fin_taz.c \
+	src/formats/fan_fob.c \
 	src/formats/params_car.c \
 	src/formats/tex_loader.c
 
 ENGINE_SRCS := \
 	$(FORMAT_SRCS) \
 	src/physics/rv_physics.c \
+	src/game/rv_ai.c \
+	src/game/rv_weapons.c \
 	src/platform/ps2/ps2_platform.c \
 	src/platform/ps2/ps2_audio.c \
 	src/render/rv_vram.c \
@@ -131,7 +134,7 @@ host-test:
 	@mkdir -p $(BUILD_DIR)/host
 	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) tests/test_formats.c -lm -o $(BUILD_DIR)/host/test_formats
 	./$(BUILD_DIR)/host/test_formats --assets "$(ASSETS_DIR)"
-	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) src/physics/rv_physics.c tests/test_physics.c -lm -o $(BUILD_DIR)/host/test_physics
+	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) src/physics/rv_physics.c src/game/rv_ai.c src/game/rv_weapons.c tests/test_physics.c -lm -o $(BUILD_DIR)/host/test_physics
 	./$(BUILD_DIR)/host/test_physics --assets "$(ASSETS_DIR)"
 
 clean:

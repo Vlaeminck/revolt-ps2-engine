@@ -1,4 +1,5 @@
 #include "formats/rv_formats.h"
+#include "common/rv_math.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,11 +132,32 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
     out->hardness      = 0.0f;
     out->ang_res       = 0.001f;
     out->res_mod       = 25.0f;
+    out->car_class     = 0;
+    out->rating        = 1;
+    out->under_thresh  = 300.0f;
+    out->under_range   = 1500.0f;
+    out->under_front   = 1400.0f;
+    out->under_rear    = 1400.0f;
+    out->under_max     = 0.55f;
+    out->over_max      = 0.65f;
+    out->spinner_model = -1;
+    out->spinner_axis  = rv_v3(0.0f, 1.0f, 0.0f);
+    out->aerial_sec_model = -1;
+    out->aerial_top_model = -1;
+    out->aerial_dir       = rv_v3(0.0f, -1.0f, 0.0f);
+    out->aerial_length    = 18.0f;
+    out->aerial_stiffness = 2000.0f;
+    out->aerial_damping   = 5.5f;
     for (int i = 0; i < 4; ++i) {
+        out->spring_model[i]       = -1;
         out->spring_length[i]      = 12.0f;
         out->spring_stiffness[i]   = 500.0f;
         out->spring_damping[i]     = 10.0f;
         out->spring_restitution[i] = -0.85f;
+        out->pin_model[i]          = -1;
+        out->axle_model[i]         = -1;
+        out->wheels[i].skid_width    = 10.0f;
+        out->wheels[i].axle_friction = 0.02f;
     }
 
     rv_tok_t tok = { text, text + size };
@@ -158,6 +180,10 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
             if (next_token(&tok, val, sizeof(val))) {
                 rv_strcopy(out->tpage_path, sizeof(out->tpage_path), val);
             }
+        } else if (rv_strcasecmp(key, "Class") == 0) {
+            out->car_class = next_int(&tok);
+        } else if (rv_strcasecmp(key, "Rating") == 0) {
+            out->rating = next_int(&tok);
         } else if (rv_strcasecmp(key, "TopEnd") == 0) {
             out->top_end = next_float(&tok);
         } else if (rv_strcasecmp(key, "Acc") == 0) {
@@ -215,6 +241,9 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                         else if (rv_strcasecmp(val, "Radius") == 0) w->radius = next_float(&tok);
                         else if (rv_strcasecmp(val, "Mass") == 0) w->mass = next_float(&tok);
                         else if (rv_strcasecmp(val, "MaxPos") == 0) w->max_pos = next_float(&tok);
+                        else if (rv_strcasecmp(val, "SkidWidth") == 0) w->skid_width = next_float(&tok);
+                        else if (rv_strcasecmp(val, "ToeIn") == 0) w->toe_in = next_float(&tok);
+                        else if (rv_strcasecmp(val, "AxleFriction") == 0) w->axle_friction = next_float(&tok);
                         else if (rv_strcasecmp(val, "Grip") == 0) w->grip = next_float(&tok);
                         else if (rv_strcasecmp(val, "StaticFriction") == 0) w->static_friction = next_float(&tok);
                         else if (rv_strcasecmp(val, "KineticFriction") == 0) w->kinetic_friction = next_float(&tok);
@@ -229,7 +258,9 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                 if (sidx >= 0 && sidx < 4) {
                     while (next_token(&tok, val, sizeof(val))) {
                         if (val[0] == '}') break;
-                        if (rv_strcasecmp(val, "Length") == 0) out->spring_length[sidx] = next_float(&tok);
+                        if (rv_strcasecmp(val, "ModelNum") == 0) out->spring_model[sidx] = next_int(&tok);
+                        else if (rv_strcasecmp(val, "Offset") == 0) out->spring_offset[sidx] = next_vec3(&tok);
+                        else if (rv_strcasecmp(val, "Length") == 0) out->spring_length[sidx] = next_float(&tok);
                         else if (rv_strcasecmp(val, "Stiffness") == 0) out->spring_stiffness[sidx] = next_float(&tok);
                         else if (rv_strcasecmp(val, "Damping") == 0) out->spring_damping[sidx] = next_float(&tok);
                         else if (rv_strcasecmp(val, "Restitution") == 0) out->spring_restitution[sidx] = next_float(&tok);
@@ -238,18 +269,71 @@ bool rv_parse_car_params(const char *text, size_t size, rv_car_params_t *out) {
                     skip_block(&tok);
                 }
             }
-        } else if (rv_strcasecmp(key, "PIN") == 0 ||
-                   rv_strcasecmp(key, "AXLE") == 0 ||
-                   rv_strcasecmp(key, "SPINNER") == 0 ||
-                   rv_strcasecmp(key, "AERIAL") == 0 ||
-                   rv_strcasecmp(key, "AI") == 0) {
-            /* Consume optional index + block */
-            while (next_token(&tok, val, sizeof(val))) {
-                if (val[0] == '{') {
+        } else if (rv_strcasecmp(key, "PIN") == 0) {
+            int pidx = next_int(&tok);
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                if (pidx >= 0 && pidx < 4) {
+                    while (next_token(&tok, val, sizeof(val))) {
+                        if (val[0] == '}') break;
+                        if (rv_strcasecmp(val, "ModelNum") == 0) out->pin_model[pidx] = next_int(&tok);
+                        else if (rv_strcasecmp(val, "Offset") == 0) out->pin_offset[pidx] = next_vec3(&tok);
+                        else if (rv_strcasecmp(val, "Length") == 0) out->pin_length[pidx] = next_float(&tok);
+                    }
+                } else {
                     skip_block(&tok);
-                    break;
                 }
-                if (val[0] == '}') break;
+            }
+        } else if (rv_strcasecmp(key, "AXLE") == 0) {
+            int aidx = next_int(&tok);
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                if (aidx >= 0 && aidx < 4) {
+                    while (next_token(&tok, val, sizeof(val))) {
+                        if (val[0] == '}') break;
+                        if (rv_strcasecmp(val, "ModelNum") == 0) out->axle_model[aidx] = next_int(&tok);
+                        else if (rv_strcasecmp(val, "Offset") == 0) out->axle_offset[aidx] = next_vec3(&tok);
+                        else if (rv_strcasecmp(val, "Length") == 0) out->axle_length[aidx] = next_float(&tok);
+                    }
+                } else {
+                    skip_block(&tok);
+                }
+            }
+        } else if (rv_strcasecmp(key, "SPINNER") == 0) {
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                while (next_token(&tok, val, sizeof(val))) {
+                    if (val[0] == '}') break;
+                    if (rv_strcasecmp(val, "ModelNum") == 0) out->spinner_model = next_int(&tok);
+                    else if (rv_strcasecmp(val, "Offset") == 0) out->spinner_offset = next_vec3(&tok);
+                    else if (rv_strcasecmp(val, "Axis") == 0) out->spinner_axis = next_vec3(&tok);
+                    else if (rv_strcasecmp(val, "AngVel") == 0) out->spinner_ang_vel = next_float(&tok);
+                }
+            }
+        } else if (rv_strcasecmp(key, "AERIAL") == 0) {
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                while (next_token(&tok, val, sizeof(val))) {
+                    if (val[0] == '}') break;
+                    if (rv_strcasecmp(val, "SecModelNum") == 0) out->aerial_sec_model = next_int(&tok);
+                    else if (rv_strcasecmp(val, "TopModelNum") == 0) out->aerial_top_model = next_int(&tok);
+                    else if (rv_strcasecmp(val, "Offset") == 0) out->aerial_offset = next_vec3(&tok);
+                    else if (rv_strcasecmp(val, "Direction") == 0) out->aerial_dir = next_vec3(&tok);
+                    else if (rv_strcasecmp(val, "Length") == 0) out->aerial_length = next_float(&tok);
+                    else if (rv_strcasecmp(val, "Stiffness") == 0) out->aerial_stiffness = next_float(&tok);
+                    else if (rv_strcasecmp(val, "Damping") == 0) out->aerial_damping = next_float(&tok);
+                }
+                if (out->aerial_sec_model >= 0 && out->aerial_length > 1.0f) {
+                    out->has_aerial = true;
+                }
+            }
+        } else if (rv_strcasecmp(key, "AI") == 0) {
+            if (next_token(&tok, val, sizeof(val)) && val[0] == '{') {
+                while (next_token(&tok, val, sizeof(val))) {
+                    if (val[0] == '}') break;
+                    if (rv_strcasecmp(val, "UnderThresh") == 0) out->under_thresh = next_float(&tok);
+                    else if (rv_strcasecmp(val, "UnderRange") == 0) out->under_range = next_float(&tok);
+                    else if (rv_strcasecmp(val, "UnderFront") == 0) out->under_front = next_float(&tok);
+                    else if (rv_strcasecmp(val, "UnderRear") == 0) out->under_rear = next_float(&tok);
+                    else if (rv_strcasecmp(val, "UnderMax") == 0) out->under_max = next_float(&tok);
+                    else if (rv_strcasecmp(val, "OverMax") == 0) out->over_max = next_float(&tok);
+                }
             }
         }
     }
