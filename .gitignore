@@ -48,6 +48,10 @@ __pycache__/
 *.ppm
 *.png
 *.jpg
+*.mp4
+
+# Local Reddit showcase media (screenshots, videos, drafts)
+reddit/
 
 # Editor / OS junk
 .DS_Store
