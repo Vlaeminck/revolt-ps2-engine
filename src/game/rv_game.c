@@ -1087,9 +1087,33 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     rcam.down_hint = g_cam.up_down_hint;
     rcam.fov_y_deg = (pcar->turbo_timer > 0.0f) ? 68.0f : 62.0f;
     rcam.z_near    = 14.0f;
-    /* Adaptive Far-Clip (NFSU2-style): trims unseen far geometry behind houses/fences when racing 5-8 cars! */
-    float max_far  = (g_racer_count >= 5) ? 7800.0f : 9000.0f;
-    rcam.z_far     = RV_CLAMP(g_inf.far_clip, 4800.0f, max_far);
+    /* Adaptive Far-Clip + PS2 GS Hardware Atmospheric Distance Fog (zero abrupt cutoff!) */
+    float max_far  = (g_racer_count >= 5) ? 8400.0f : 10200.0f;
+    rcam.z_far     = RV_CLAMP(g_inf.far_clip, 5600.0f, max_far);
+    rcam.fog_enable = true;
+    rcam.fog_end    = rcam.z_far * 0.90f;
+    rcam.fog_start  = RV_CLAMP(rcam.z_far * 0.48f, 2200.0f, rcam.fog_end - 1800.0f);
+    if (g_inf.fog_start > 1500.0f && g_inf.fog_start < rcam.fog_start) {
+        rcam.fog_start = g_inf.fog_start;
+    }
+    if (g_has_skybox) {
+        int luma = ((int)g_inf.fog_color[0] + (int)g_inf.fog_color[1] + (int)g_inf.fog_color[2]) / 3;
+        if (luma > 80) {
+            /* Bright outdoor skybox: soft pale atmospheric horizon mist */
+            rcam.fog_r = (uint8_t)(((int)g_inf.fog_color[0] + 232) / 2);
+            rcam.fog_g = (uint8_t)(((int)g_inf.fog_color[1] + 240) / 2);
+            rcam.fog_b = (uint8_t)(((int)g_inf.fog_color[2] + 248) / 2);
+        } else {
+            /* Night/dark skybox (e.g. Toytanic 2): deep night mist */
+            rcam.fog_r = (uint8_t)RV_MAX((int)g_inf.fog_color[0], 14);
+            rcam.fog_g = (uint8_t)RV_MAX((int)g_inf.fog_color[1], 18);
+            rcam.fog_b = (uint8_t)RV_MAX((int)g_inf.fog_color[2], 28);
+        }
+    } else {
+        rcam.fog_r = g_inf.fog_color[0];
+        rcam.fog_g = g_inf.fog_color[1];
+        rcam.fog_b = g_inf.fog_color[2];
+    }
 
     rv_render_begin(&rcam);
     if (g_has_skybox) {
@@ -1097,7 +1121,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     }
     rv_render_world(&g_world);
 
-    /* Render visible .fin track instances with NFSU2-style distance + size culling! */
+    /* Render visible .fin track instances: medium/large props stay visible until 100% inside fog! */
     int props_vis = 0;
     for (int32_t i = 0; i < g_fin.count; ++i) {
         const rv_instance_t *it = &g_fin.items[i];
@@ -1109,8 +1133,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         mtx.m[1][0] = it->rot[1]; mtx.m[1][1] = it->rot[4]; mtx.m[1][2] = it->rot[7]; mtx.m[1][3] = it->pos.y;
         mtx.m[2][0] = it->rot[2]; mtx.m[2][1] = it->rot[5]; mtx.m[2][2] = it->rot[8]; mtx.m[2][3] = it->pos.z;
         rv_vec3_t world_center = rv_mat4_mul_point(&mtx, im->bound_center);
-        float prop_max_d = (im->bound_radius < 45.0f) ? 2800.0f
-                         : ((im->bound_radius < 160.0f) ? 5400.0f : rcam.z_far);
+        float prop_max_d = (im->bound_radius < 45.0f) ? 4800.0f : rcam.z_far;
         if (!rv_render_sphere_visible_dist(world_center, im->bound_radius + 80.0f, prop_max_d, NULL)) continue;
         props_vis++;
         rv_render_mesh_transformed(im, &mtx, RV_TPAGE_USE_MESH);
@@ -1139,7 +1162,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
             cars_vis++;
         }
     }
-    rv_render_flush();
+    rv_render_end();
     uint64_t t_ren1 = plat_get_time_us();
 
     /* Update real PS2 Hardware Profiler metrics (EMA smoothed for clean TV readability) */

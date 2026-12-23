@@ -25,6 +25,7 @@ typedef struct {
     float x, y, z;
     float u, v;
     float r, g, b, a;
+    float fog; /* 255.0 = clear, 0.0 = 100% distance fog */
 } rv_clip_vtx_t;
 
 static rv_mat4_t         g_view;
@@ -38,7 +39,30 @@ static float             g_tan_hx;
 static float             g_tan_hy;
 static float             g_sec_hx;
 static float             g_sec_hy;
+static bool              g_fog_enable;
+static float             g_fog_start;
+static float             g_fog_inv_range;
+static uint8_t           g_fog_r, g_fog_g, g_fog_b;
 static rv_render_stats_t g_stats;
+
+static void gs_set_fog_color(GSGLOBAL *gs, uint8_t r, uint8_t g, uint8_t b) {
+    if (!gs) return;
+    u64 *p = (u64 *)gsKit_heap_alloc(gs, 1, 16, GIF_AD);
+    if (!p) return;
+    *p++ = GIF_TAG_AD(1);
+    *p++ = GIF_AD;
+    *p++ = ((u64)r) | ((u64)g << 8) | ((u64)b << 16);
+    *p++ = GS_FOGCOL;
+}
+
+static inline float compute_fog_factor(float vz) {
+    if (!g_fog_enable || vz <= g_fog_start) return 255.0f;
+    float t = (vz - g_fog_start) * g_fog_inv_range;
+    if (t >= 1.0f) return 0.0f;
+    /* Smoothstep S-curve: keeps foreground/midground crisp while dissolving the horizon softly! */
+    float s = t * t * (3.0f - 2.0f * t);
+    return (1.0f - s) * 255.0f;
+}
 
 static void flush_batch_slot(int bslot, int logical_id) {
     int count = g_batch_count[bslot];
@@ -64,6 +88,14 @@ void rv_render_flush(void) {
     g_dyn_logical_id = -1;
 }
 
+void rv_render_end(void) {
+    rv_render_flush();
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (gs) {
+        gs->PrimFogEnable = GS_SETTING_OFF;
+    }
+}
+
 void rv_render_begin(const rv_camera_t *cam) {
     memset(&g_stats, 0, sizeof(g_stats));
     rv_vram_begin_frame();
@@ -79,6 +111,24 @@ void rv_render_begin(const rv_camera_t *cam) {
 
     g_z_near = RV_MAX(cam->z_near, 8.0f);
     g_z_far  = RV_MAX(cam->z_far, g_z_near + 100.0f);
+
+    /* Hardware PS2 GS Per-Pixel Distance Fog (GS_FOGCOL + PRIM.FGE + GS_XYZF2) */
+    g_fog_enable    = cam->fog_enable;
+    g_fog_start     = cam->fog_start;
+    g_fog_inv_range = 1.0f / RV_MAX(cam->fog_end - cam->fog_start, 250.0f);
+    g_fog_r         = cam->fog_r;
+    g_fog_g         = cam->fog_g;
+    g_fog_b         = cam->fog_b;
+
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (gs) {
+        if (g_fog_enable) {
+            gs_set_fog_color(gs, g_fog_r, g_fog_g, g_fog_b);
+            gs->PrimFogEnable = GS_SETTING_ON;
+        } else {
+            gs->PrimFogEnable = GS_SETTING_OFF;
+        }
+    }
 
     float fov_rad = RV_CLAMP(cam->fov_y_deg, 30.0f, 110.0f) * RV_DEG2RAD;
     float tan_hy  = tanf(fov_rad * 0.5f);
@@ -132,6 +182,7 @@ static rv_clip_vtx_t lerp_vtx(const rv_clip_vtx_t *a, const rv_clip_vtx_t *b, fl
     o.g = a->g + (b->g - a->g) * t;
     o.b = a->b + (b->b - a->b) * t;
     o.a = a->a + (b->a - a->a) * t;
+    o.fog = a->fog + (b->fog - a->fog) * t;
     return o;
 }
 
@@ -259,14 +310,38 @@ static void emit_projected_tri_bias(const rv_clip_vtx_t *v0,
             dst[k].stq.st.s    = vs[k]->u * qs[k];
             dst[k].stq.st.t    = vs[k]->v * qs[k];
             dst[k].stq.tag     = GS_ST;
-            dst[k].xyz2        = vertex_to_XYZ2(gs, sxs[k], sys[k], izs[k]);
+            if (g_fog_enable) {
+                uint32_t f8 = (uint32_t)RV_CLAMP((int)(vs[k]->fog + 0.5f), 0, 255);
+                dst[k].xyz2.xyz.x = gsKit_float_to_int_x(gs, sxs[k]);
+                dst[k].xyz2.xyz.y = gsKit_float_to_int_y(gs, sys[k]);
+                dst[k].xyz2.xyz.z = ((uint32_t)izs[k] & 0x00FFFFFFu) | (f8 << 24);
+                dst[k].xyz2.tag   = GS_XYZF2;
+            } else {
+                dst[k].xyz2 = vertex_to_XYZ2(gs, sxs[k], sys[k], izs[k]);
+            }
         }
         g_batch_count[bslot] += 3;
     } else {
-        uint32_t c0 = rv_rgba((uint8_t)v0->r, (uint8_t)v0->g, (uint8_t)v0->b, (uint8_t)v0->a);
-        uint32_t c1 = rv_rgba((uint8_t)v1->r, (uint8_t)v1->g, (uint8_t)v1->b, (uint8_t)v1->a);
-        uint32_t c2 = rv_rgba((uint8_t)v2->r, (uint8_t)v2->g, (uint8_t)v2->b, (uint8_t)v2->a);
-        plat_draw_tri_gouraud_3d(sx0, sy0, iz0, c0, sx1, sy1, iz1, c1, sx2, sy2, iz2, c2);
+        /* Untextured Gouraud 3D tris (skidmarks, effects): blend vertex RGB directly with fog color */
+        uint32_t cols[3];
+        const rv_clip_vtx_t *vs[3] = { v0, v1, v2 };
+        for (int k = 0; k < 3; ++k) {
+            float cr = vs[k]->r, cg = vs[k]->g, cb = vs[k]->b;
+            if (g_fog_enable) {
+                float f = RV_CLAMP(vs[k]->fog * (1.0f / 255.0f), 0.0f, 1.0f);
+                cr = cr * f + (float)g_fog_r * (1.0f - f);
+                cg = cg * f + (float)g_fog_g * (1.0f - f);
+                cb = cb * f + (float)g_fog_b * (1.0f - f);
+            }
+            cols[k] = rv_rgba((uint8_t)RV_CLAMP((int)cr, 0, 255),
+                              (uint8_t)RV_CLAMP((int)cg, 0, 255),
+                              (uint8_t)RV_CLAMP((int)cb, 0, 255),
+                              (uint8_t)RV_CLAMP((int)vs[k]->a, 0, 255));
+        }
+        int prev_fog = gs->PrimFogEnable;
+        gs->PrimFogEnable = GS_SETTING_OFF;
+        plat_draw_tri_gouraud_3d(sx0, sy0, iz0, cols[0], sx1, sy1, iz1, cols[1], sx2, sy2, iz2, cols[2]);
+        gs->PrimFogEnable = prev_fog;
     }
 
     g_stats.tris_submitted++;
@@ -440,6 +515,7 @@ static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int
             poly_in[k].g = (float)((col >> 8) & 0xFFu);
             poly_in[k].b = (float)((col >> 16) & 0xFFu);
             poly_in[k].a = (float)((col >> 24) & 0xFFu);
+            poly_in[k].fog = compute_fog_factor(vps[k].z);
         }
 
         if ((oc_or & (uint8_t)~2u) == 0) {
@@ -492,7 +568,52 @@ void rv_render_skybox(const rv_camera_t *cam) {
         float face_dot = FACE_DIR[f][0] * cam_fwd.x + FACE_DIR[f][1] * cam_fwd.y + FACE_DIR[f][2] * cam_fwd.z;
         if (face_dot < -0.58f) continue;
 
+        if (f < 4 && g_fog_enable) {
+            /* 4 Side Skybox Faces: 3 horizontal bands so upper sky & clouds stay crystal clear (F=255),
+             * while the horizon line smoothly dissolves into FOGCOL (F=0) matching distant fogged roads! */
+            static const float Y_BANDS[4] = { -1.0f, -0.24f, 0.04f, 1.0f };
+            static const float V_BANDS[4] = { 0.005f, 0.382f, 0.520f, 0.995f };
+            static const float F_BANDS[4] = { 255.0f, 255.0f,   0.0f,  0.0f };
+            bool face_drawn = false;
+            for (int b = 0; b < 3; ++b) {
+                float y_top = Y_BANDS[b], y_bot = Y_BANDS[b + 1];
+                float v_top = V_BANDS[b], v_bot = V_BANDS[b + 1];
+                float f_top = F_BANDS[b], f_bot = F_BANDS[b + 1];
+                const float ys[4] = { y_top, y_top, y_bot, y_bot };
+                const float vs[4] = { v_top, v_top, v_bot, v_bot };
+                const float fs[4] = { f_top, f_top, f_bot, f_bot };
+                int behind = 0;
+                for (int k = 0; k < 4; ++k) {
+                    rv_vec3_t wp = rv_v3(
+                        cam->eye.x + FACE_VERTS[f][k][0] * s,
+                        cam->eye.y + ys[k] * s,
+                        cam->eye.z + FACE_VERTS[f][k][2] * s
+                    );
+                    rv_vec3_t vp = rv_mat4_mul_point(&g_view, wp);
+                    if (vp.z < g_z_near) behind++;
+                    pin[k].x = vp.x; pin[k].y = vp.y; pin[k].z = vp.z;
+                    pin[k].u = FACE_UV[k][0]; pin[k].v = vs[k];
+                    pin[k].r = 228.0f; pin[k].g = 228.0f; pin[k].b = 228.0f; pin[k].a = 255.0f;
+                    pin[k].fog = fs[k];
+                }
+                if (behind == 4) continue;
+                int on = clip_poly_frustum(pin, 4, pout);
+                if (on < 3) continue;
+                face_drawn = true;
+                for (int k = 1; k + 1 < on; ++k) {
+                    emit_projected_tri_bias(&pout[0], &pout[k], &pout[k + 1], slot, true, -1);
+                }
+            }
+            if (face_drawn) {
+                g_stats.sky_faces_drawn++;
+                flush_batch_slot(RV_DYN_BATCH_IDX, slot);
+                g_dyn_logical_id = -1;
+            }
+            continue;
+        }
+
         int behind = 0;
+        float sky_f = (f == 5 && g_fog_enable) ? 0.0f : 255.0f;
         for (int k = 0; k < 4; ++k) {
             rv_vec3_t wp = rv_v3(
                 cam->eye.x + FACE_VERTS[f][k][0] * s,
@@ -504,6 +625,7 @@ void rv_render_skybox(const rv_camera_t *cam) {
             pin[k].x = vp.x; pin[k].y = vp.y; pin[k].z = vp.z;
             pin[k].u = FACE_UV[k][0]; pin[k].v = FACE_UV[k][1];
             pin[k].r = 228.0f; pin[k].g = 228.0f; pin[k].b = 228.0f; pin[k].a = 255.0f;
+            pin[k].fog = sky_f;
         }
         if (behind == 4) continue;
         int on = clip_poly_frustum(pin, 4, pout);
@@ -595,6 +717,7 @@ void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t 
         pin[k].x = vp.x; pin[k].y = vp.y; pin[k].z = vp.z;
         pin[k].u = 0.0f; pin[k].v = 0.0f;
         pin[k].r = cr;   pin[k].g = cg;   pin[k].b = cb;   pin[k].a = ca;
+        pin[k].fog = compute_fog_factor(vp.z);
     }
     if (behind == 4 || beyond == 4) return;
 

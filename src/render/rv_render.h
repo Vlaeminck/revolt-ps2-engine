@@ -11,6 +11,10 @@ typedef struct {
     float     fov_y_deg;
     float     z_near;
     float     z_far;
+    bool      fog_enable;
+    float     fog_start;
+    float     fog_end;
+    uint8_t   fog_r, fog_g, fog_b;
 } rv_camera_t;
 
 typedef struct {
@@ -33,6 +37,7 @@ void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t 
 bool rv_render_sphere_visible(rv_vec3_t center_world, float radius);
 bool rv_render_sphere_visible_dist(rv_vec3_t center_world, float radius, float max_dist, float *out_dist);
 void rv_render_flush(void);
+void rv_render_end(void);
 
 const rv_render_stats_t *rv_render_get_stats(void);
 
