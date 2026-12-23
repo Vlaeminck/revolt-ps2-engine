@@ -562,7 +562,8 @@ static void car_substep_6dof(rv_car_state_t *car,
     float inv_mass      = 1.0f / mass;
     float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f);
     float max_rev_speed = max_fwd_speed * 0.38f;
-    float acc_stat      = (params->acc > 0.5f) ? params->acc : 5.5f;
+    /* Clamp special bonus cars (Panga, Probe UFO, Clockwork have Acc=50.0 in parameters.txt) */
+    float acc_stat      = RV_CLAMP((params->acc > 0.5f) ? params->acc : 5.5f, 2.5f, 12.5f);
     float downforce     = RV_CLAMP(params->downforce_mod, 0.5f, 5.0f);
     float steer_mod     = RV_CLAMP(params->steer_mod, 0.15f, 1.0f);
     float res_mod       = RV_CLAMP(params->res_mod, 5.0f, 50.0f);

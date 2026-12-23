@@ -351,9 +351,48 @@ void rv_render_skybox(const rv_camera_t *cam) {
     plat_set_ztest(true);
 }
 
+/* O(1) per-frame mesh visit stamp for 2-level BigCubes deduplication (zero memset!) */
+#define RV_MAX_WORLD_MESHES 8192
+static uint32_t g_mesh_stamp[RV_MAX_WORLD_MESHES];
+static uint32_t g_frame_stamp = 0;
+
 void rv_render_world(const rv_world_t *world) {
     if (!world || !world->meshes) return;
 
+    if (world->bigcube_count > 0 && world->bigcubes) {
+        g_frame_stamp++;
+        if (g_frame_stamp == 0) {
+            memset(g_mesh_stamp, 0, sizeof(g_mesh_stamp));
+            g_frame_stamp = 1;
+        }
+        /* Level 1: Frustum-cull coarse BigCubes (e.g. 268 spheres instead of 2453 meshes!) */
+        for (int32_t b = 0; b < world->bigcube_count; ++b) {
+            const rv_bigcube_t *bc = &world->bigcubes[b];
+            if (bc->cube_count == 0 || !bc->cube_indices) continue;
+            if (!sphere_in_frustum(bc->center, bc->size + 16.0f)) {
+                continue;
+            }
+            /* Level 2: Test only child meshes belonging to visible BigCubes */
+            for (uint32_t k = 0; k < bc->cube_count; ++k) {
+                uint32_t midx = bc->cube_indices[k];
+                if (midx >= (uint32_t)world->mesh_count) continue;
+                if (midx < RV_MAX_WORLD_MESHES) {
+                    if (g_mesh_stamp[midx] == g_frame_stamp) continue;
+                    g_mesh_stamp[midx] = g_frame_stamp;
+                }
+                const rv_mesh_t *mesh = &world->meshes[midx];
+                g_stats.meshes_tested++;
+                if (!sphere_in_frustum(mesh->bound_center, mesh->bound_radius)) {
+                    continue;
+                }
+                g_stats.meshes_visible++;
+                render_mesh_internal(mesh, &g_view, -1);
+            }
+        }
+        return;
+    }
+
+    /* Fallback linear scan if .w has no BigCubes */
     for (int32_t m = 0; m < world->mesh_count; ++m) {
         const rv_mesh_t *mesh = &world->meshes[m];
         g_stats.meshes_tested++;

@@ -14,15 +14,26 @@
 #include <string.h>
 #include <math.h>
 
-#define RV_MAX_MENU_ENTRIES 16
+#define RV_MAX_TRACKS       32
+#define RV_MAX_CARS         48
 #define RV_MAX_INST_MODELS  64
-#define RV_LEVEL_ARENA_SIZE (10u * 1024u * 1024u) /* 10 MB dedicated level+car arena in 32 MB EE RAM */
+#define RV_LEVEL_ARENA_SIZE (12u * 1024u * 1024u) /* 12 MB level+car arena (leaves ~18 MB free in 32 MB EE RAM) */
 #define RV_PERM_ARENA_SIZE  (256u * 1024u)
 
 typedef struct {
     char id[24];
     char display_name[48];
-} rv_entry_t;
+    char category[12]; /* RACE, STUNT, BATTLE */
+} rv_track_entry_t;
+
+typedef struct {
+    char  id[24];
+    char  display_name[48];
+    float top_speed;
+    float acc;
+    float mass;
+    char  drive[8];    /* 4WD, FWD, RWD */
+} rv_car_entry_t;
 
 typedef enum {
     STATE_MENU = 0,
@@ -35,10 +46,10 @@ static uint8_t g_level_mem[RV_LEVEL_ARENA_SIZE] RV_ALIGN(64);
 static rv_arena_t g_perm_arena;
 static rv_arena_t g_level_arena;
 
-static rv_entry_t g_tracks[RV_MAX_MENU_ENTRIES];
-static int        g_track_count = 0;
-static rv_entry_t g_cars[RV_MAX_MENU_ENTRIES];
-static int        g_car_count   = 0;
+static rv_track_entry_t g_tracks[RV_MAX_TRACKS];
+static int              g_track_count = 0;
+static rv_car_entry_t   g_cars[RV_MAX_CARS];
+static int              g_car_count   = 0;
 
 static int  g_sel_track = 0;
 static int  g_sel_car   = 0;
@@ -105,22 +116,34 @@ static void load_manifest(void) {
             trim_crlf(line);
             if (line[0] == '\0' || line[0] == '#') continue;
 
-            /* Format: TRACK|NHOOD1|Toys in the Hood   or   CAR|RC|RC Bandit */
-            char *sep1 = strchr(line, '|');
-            if (!sep1) continue;
-            *sep1++ = '\0';
-            char *sep2 = strchr(sep1, '|');
-            if (!sep2) continue;
-            *sep2++ = '\0';
+            /* Format:
+             *   TRACK|NHOOD1|Toys in the Hood|RACE
+             *   CAR|COUGAR|Cougar|49.0|7.9|2.0|FWD */
+            char *fields[8];
+            int nf = 0;
+            char *cur = line;
+            while (nf < 8) {
+                fields[nf++] = cur;
+                char *bar = strchr(cur, '|');
+                if (!bar) break;
+                *bar = '\0';
+                cur = bar + 1;
+            }
+            if (nf < 3) continue;
 
-            if (strcmp(line, "TRACK") == 0 && g_track_count < RV_MAX_MENU_ENTRIES) {
-                snprintf(g_tracks[g_track_count].id, sizeof(g_tracks[0].id), "%s", sep1);
-                snprintf(g_tracks[g_track_count].display_name, sizeof(g_tracks[0].display_name), "%s", sep2);
-                g_track_count++;
-            } else if (strcmp(line, "CAR") == 0 && g_car_count < RV_MAX_MENU_ENTRIES) {
-                snprintf(g_cars[g_car_count].id, sizeof(g_cars[0].id), "%s", sep1);
-                snprintf(g_cars[g_car_count].display_name, sizeof(g_cars[0].display_name), "%s", sep2);
-                g_car_count++;
+            if (strcmp(fields[0], "TRACK") == 0 && g_track_count < RV_MAX_TRACKS) {
+                rv_track_entry_t *te = &g_tracks[g_track_count++];
+                snprintf(te->id, sizeof(te->id), "%s", fields[1]);
+                snprintf(te->display_name, sizeof(te->display_name), "%s", fields[2]);
+                snprintf(te->category, sizeof(te->category), "%s", (nf >= 4 && fields[3][0]) ? fields[3] : "RACE");
+            } else if (strcmp(fields[0], "CAR") == 0 && g_car_count < RV_MAX_CARS) {
+                rv_car_entry_t *ce = &g_cars[g_car_count++];
+                snprintf(ce->id, sizeof(ce->id), "%s", fields[1]);
+                snprintf(ce->display_name, sizeof(ce->display_name), "%s", fields[2]);
+                ce->top_speed = (nf >= 4) ? strtof(fields[3], NULL) : 33.5f;
+                ce->acc       = (nf >= 5) ? strtof(fields[4], NULL) : 6.0f;
+                ce->mass      = (nf >= 6) ? strtof(fields[5], NULL) : 1.5f;
+                snprintf(ce->drive, sizeof(ce->drive), "%s", (nf >= 7 && fields[6][0]) ? fields[6] : "4WD");
             }
         }
     }
@@ -133,12 +156,17 @@ static void load_manifest(void) {
         extern const char *plat_vfs_diag(void);
         snprintf(g_tracks[0].id, sizeof(g_tracks[0].id), "NHOOD1");
         snprintf(g_tracks[0].display_name, sizeof(g_tracks[0].display_name), "Toys in the Hood");
+        snprintf(g_tracks[0].category, sizeof(g_tracks[0].category), "RACE");
         g_track_count = 1;
         snprintf(g_status_msg, sizeof(g_status_msg), "%s", plat_vfs_diag());
     }
     if (g_car_count == 0) {
         snprintf(g_cars[0].id, sizeof(g_cars[0].id), "RC");
         snprintf(g_cars[0].display_name, sizeof(g_cars[0].display_name), "RC Bandit");
+        g_cars[0].top_speed = 33.5f;
+        g_cars[0].acc       = 6.9f;
+        g_cars[0].mass      = 1.2f;
+        snprintf(g_cars[0].drive, sizeof(g_cars[0].drive), "4WD");
         g_car_count = 1;
     }
 }
@@ -345,6 +373,18 @@ static void format_time(float sec, char *out, size_t out_sz) {
     snprintf(out, out_sz, "%02d:%02d.%02d", mins, secs, cs);
 }
 
+static void draw_stat_bar(float x, float y, float w, const char *label, float norm, uint32_t fill_col, const char *val_txt) {
+    plat_draw_text(x, y, 1.0f, rv_rgba(180, 210, 240, 255), "%s", label);
+    float bx = x + 38.0f;
+    float bw = w - 42.0f;
+    float fw = RV_CLAMP(norm, 0.05f, 1.0f) * bw;
+    plat_draw_rect(bx, y + 1.0f, bw, 8.0f, rv_rgba(32, 42, 62, 230));
+    plat_draw_rect(bx, y + 1.0f, fw, 8.0f, fill_col);
+    if (val_txt && val_txt[0]) {
+        plat_draw_text(bx + bw + 5.0f, y, 0.95f, rv_rgba(235, 240, 250, 255), "%s", val_txt);
+    }
+}
+
 static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     if (pad->pressed & RV_BTN_UP) {
         g_menu_row = (g_menu_row + 3) % 4;
@@ -354,25 +394,19 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         g_menu_row = (g_menu_row + 1) % 4;
         ps2_audio_play_beep(520.0f, 0.04f);
     }
-    if (pad->pressed & RV_BTN_LEFT) {
+    /* Fast paging (+5/-5) with R1/L1 across full 18-track / 34-car roster! */
+    int delta = 0;
+    if (pad->pressed & RV_BTN_LEFT)  delta = -1;
+    if (pad->pressed & RV_BTN_RIGHT) delta =  1;
+    if (pad->pressed & RV_BTN_L1)    delta = -5;
+    if (pad->pressed & RV_BTN_R1)    delta =  5;
+
+    if (delta != 0) {
         if (g_menu_row == 0 && g_track_count > 1) {
-            g_sel_track = (g_sel_track + g_track_count - 1) % g_track_count;
+            g_sel_track = (g_sel_track + delta % g_track_count + g_track_count) % g_track_count;
             ps2_audio_play_beep(660.0f, 0.04f);
         } else if (g_menu_row == 1 && g_car_count > 1) {
-            g_sel_car = (g_sel_car + g_car_count - 1) % g_car_count;
-            ps2_audio_play_beep(660.0f, 0.04f);
-        } else if (g_menu_row == 2) {
-            g_handling_mode = (g_handling_mode == RV_HANDLING_ARCADE)
-                ? RV_HANDLING_SIMULATION : RV_HANDLING_ARCADE;
-            ps2_audio_play_beep(740.0f, 0.04f);
-        }
-    }
-    if (pad->pressed & RV_BTN_RIGHT) {
-        if (g_menu_row == 0 && g_track_count > 1) {
-            g_sel_track = (g_sel_track + 1) % g_track_count;
-            ps2_audio_play_beep(660.0f, 0.04f);
-        } else if (g_menu_row == 1 && g_car_count > 1) {
-            g_sel_car = (g_sel_car + 1) % g_car_count;
+            g_sel_car = (g_sel_car + delta % g_car_count + g_car_count) % g_car_count;
             ps2_audio_play_beep(660.0f, 0.04f);
         } else if (g_menu_row == 2) {
             g_handling_mode = (g_handling_mode == RV_HANDLING_ARCADE)
@@ -392,47 +426,66 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     plat_begin_frame(rv_rgba(12, 20, 42, 255));
 
     /* Header banner */
-    plat_draw_rect(32.0f, 20.0f, 576.0f, 68.0f, rv_rgba(22, 38, 76, 230));
-    plat_draw_rect(32.0f, 84.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
-    plat_draw_text(52.0f, 30.0f, 2.4f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE");
-    plat_draw_text(52.0f, 60.0f, 1.1f, rv_rgba(165, 220, 255, 255),
-                   "NATIVE PS2 6-DOF CLEAN-ROOM ENGINE - TIME TRIAL");
+    plat_draw_rect(32.0f, 18.0f, 576.0f, 58.0f, rv_rgba(22, 38, 76, 230));
+    plat_draw_rect(32.0f, 72.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
+    plat_draw_text(48.0f, 26.0f, 2.2f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE");
+    plat_draw_text(48.0f, 52.0f, 1.0f, rv_rgba(165, 220, 255, 255),
+                   "NATIVE PS2 6-DOF ENGINE - FULL ROSTER (L1/R1: PAGE +/-5)");
 
-    /* Selection box (4 rows: Track, Car, Handling Mode, Start) */
-    plat_draw_rect(48.0f, 102.0f, 544.0f, 196.0f, rv_rgba(0, 0, 0, 175));
+    /* Selection box (4 rows: Track, Car + Live Stat Bars, Handling Mode, Start) */
+    plat_draw_rect(40.0f, 84.0f, 560.0f, 224.0f, rv_rgba(0, 0, 0, 180));
 
     uint32_t c_hi  = rv_rgba(255, 235, 70, 255);
-    uint32_t c_dim = rv_rgba(200, 210, 225, 255);
+    uint32_t c_dim = rv_rgba(205, 215, 230, 255);
 
-    if (g_menu_row == 0) plat_draw_rect(58.0f, 112.0f, 524.0f, 36.0f, rv_rgba(40, 80, 145, 210));
-    if (g_menu_row == 1) plat_draw_rect(58.0f, 152.0f, 524.0f, 36.0f, rv_rgba(40, 80, 145, 210));
-    if (g_menu_row == 2) plat_draw_rect(58.0f, 192.0f, 524.0f, 48.0f, rv_rgba(40, 80, 145, 210));
-    if (g_menu_row == 3) plat_draw_rect(58.0f, 248.0f, 524.0f, 40.0f, rv_rgba(45, 130, 65, 220));
+    if (g_menu_row == 0) plat_draw_rect(50.0f,  92.0f, 540.0f, 36.0f, rv_rgba(40, 80, 145, 215));
+    if (g_menu_row == 1) plat_draw_rect(50.0f, 132.0f, 540.0f, 72.0f, rv_rgba(40, 80, 145, 215));
+    if (g_menu_row == 2) plat_draw_rect(50.0f, 208.0f, 540.0f, 48.0f, rv_rgba(40, 80, 145, 215));
+    if (g_menu_row == 3) plat_draw_rect(50.0f, 262.0f, 540.0f, 38.0f, rv_rgba(45, 130, 65, 225));
 
-    plat_draw_text(72.0f, 122.0f, 1.5f, (g_menu_row == 0) ? c_hi : c_dim,
-                   "TRACK : < %s >", g_tracks[g_sel_track].display_name);
-    plat_draw_text(72.0f, 162.0f, 1.5f, (g_menu_row == 1) ? c_hi : c_dim,
-                   "CAR   : < %s >", g_cars[g_sel_car].display_name);
+    const rv_track_entry_t *te = &g_tracks[g_sel_track];
+    const rv_car_entry_t   *ce = &g_cars[g_sel_car];
+
+    plat_draw_text(60.0f, 102.0f, 1.35f, (g_menu_row == 0) ? c_hi : c_dim,
+                   "TRACK %02d/%02d: < %.18s >", g_sel_track + 1, g_track_count, te->display_name);
+    plat_draw_text(520.0f, 104.0f, 1.0f, rv_rgba(120, 240, 175, 255), "[%.6s]", te->category);
+
+    plat_draw_text(60.0f, 140.0f, 1.35f, (g_menu_row == 1) ? c_hi : c_dim,
+                   "CAR   %02d/%02d: < %.18s >", g_sel_car + 1, g_car_count, ce->display_name);
+    plat_draw_text(526.0f, 142.0f, 1.1f, rv_rgba(255, 210, 95, 255), "[%.3s]", ce->drive);
+
+    /* Live 3-bar Car Stats Panel (Speed / Accel / Weight) */
+    char s_spd[16], s_acc[16], s_wgt[16];
+    snprintf(s_spd, sizeof(s_spd), "%.0fMPH", ce->top_speed);
+    float acc_disp = RV_CLAMP(ce->acc, 2.0f, 12.5f);
+    snprintf(s_acc, sizeof(s_acc), "%.1f", acc_disp);
+    snprintf(s_wgt, sizeof(s_wgt), "%.1fKG", ce->mass);
+
+    draw_stat_bar(62.0f,  166.0f, 138.0f, "SPD", (ce->top_speed - 24.0f) / 26.0f, rv_rgba(65, 235, 120, 255), s_spd);
+    draw_stat_bar(248.0f, 166.0f, 132.0f, "ACC", (acc_disp - 3.0f) / 9.5f,        rv_rgba(255, 200, 55, 255), s_acc);
+    draw_stat_bar(416.0f, 166.0f, 118.0f, "WGT", (ce->mass - 0.6f) / 2.6f,        rv_rgba(110, 195, 255, 255), s_wgt);
+    plat_draw_text(62.0f, 184.0f, 0.95f, rv_rgba(180, 215, 245, 255),
+                   "DRIVE: %s  |  D-PAD L/R: NEXT  |  L1/R1: JUMP +/-5", ce->drive);
 
     const char *mode_lbl = (g_handling_mode == RV_HANDLING_ARCADE) ? "ARCADE" : "SIMULATION";
     const char *mode_desc = (g_handling_mode == RV_HANDLING_ARCADE)
         ? "HIGH GRIP, STABLE JUMPS & SNAPPY RC HANDLING"
         : "RAW 6-DOF WEIGHT, REAL DRIFT, FULL ROLL & MANUAL FLIP";
-    plat_draw_text(72.0f, 200.0f, 1.5f, (g_menu_row == 2) ? c_hi : c_dim,
+    plat_draw_text(60.0f, 216.0f, 1.4f, (g_menu_row == 2) ? c_hi : c_dim,
                    "MODE  : < %s >", mode_lbl);
-    plat_draw_text(72.0f, 222.0f, 0.95f, rv_rgba(160, 225, 255, 255), "%s", mode_desc);
+    plat_draw_text(60.0f, 238.0f, 0.95f, rv_rgba(160, 225, 255, 255), "%s", mode_desc);
 
-    plat_draw_text(196.0f, 258.0f, 1.9f, (g_menu_row == 3) ? c_hi : rv_rgba(140, 255, 160, 255),
+    plat_draw_text(196.0f, 271.0f, 1.85f, (g_menu_row == 3) ? c_hi : rv_rgba(140, 255, 160, 255),
                    "START RACE [X]");
 
     /* Controls & status */
-    plat_draw_rect(48.0f, 310.0f, 544.0f, 112.0f, rv_rgba(0, 0, 0, 155));
-    plat_draw_text(64.0f, 320.0f, 1.25f, rv_rgba(255, 200, 90, 255), "DUALSHOCK 2 CONTROLS:");
-    plat_draw_text(64.0f, 340.0f, 1.05f, rv_rgba(220, 225, 235, 255),
+    plat_draw_rect(40.0f, 316.0f, 560.0f, 108.0f, rv_rgba(0, 0, 0, 160));
+    plat_draw_text(56.0f, 326.0f, 1.2f, rv_rgba(255, 200, 90, 255), "DUALSHOCK 2 CONTROLS:");
+    plat_draw_text(56.0f, 346.0f, 1.02f, rv_rgba(220, 225, 235, 255),
                    "X/R2:GAS  SQ/L2:BRAKE/REV  O:DRIFT  STICK/DPAD:STEER");
-    plat_draw_text(64.0f, 360.0f, 1.05f, rv_rgba(220, 225, 235, 255),
+    plat_draw_text(56.0f, 366.0f, 1.02f, rv_rgba(220, 225, 235, 255),
                    "TRI:FLIP  R1:CAMERA  L1:REAR VIEW  SEL:DEBUG  START:MENU");
-    plat_draw_text(64.0f, 388.0f, 1.15f, rv_rgba(130, 255, 170, 255),
+    plat_draw_text(56.0f, 392.0f, 1.12f, rv_rgba(130, 255, 170, 255),
                    "PAD:%s AUDIO:%s FPS:%.1f | %.22s",
                    pad->connected ? (pad->analog ? "DS2" : "DIG") : "NONE",
                    ps2_audio_is_ready() ? "SPU2" : "OFF",

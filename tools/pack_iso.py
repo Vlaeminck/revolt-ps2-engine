@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-Clean-room Re-Volt PS2 ISO Packager:
-Takes user-provided Re-Volt PC assets directory (--assets), validates selected tracks & cars,
-converts 24-bit BMP texture pages to PS2-ready PSMT8 .r2t (CSM1 swizzled CLUT), stages
-clean ISO-9660 paths + ASSETS.TXT + SYSTEM.CNF + SLHB_000.01, and builds a bootable OPL/PCSX2 .ISO.
+Clean-room Re-Volt PS2 ISO Packager (v0.4 - Full 18-Track / 34-Car Roster + Parallel Cache):
+Takes user-provided Re-Volt PC assets directory (--assets), validates selected tracks & cars
+(or 'all' for the complete playable roster), converts 24-bit BMP texture pages to PS2-ready
+PSMT8 .r2t (CSM1 swizzled CLUT) using a fast multi-core cache, stages clean ISO-9660 8.3 paths
++ rich ASSETS.TXT + SYSTEM.CNF + SLHB_000.01, and builds a bootable OPL/PCSX2/Play! .ISO.
 """
 
 import argparse
+import concurrent.futures
+import hashlib
+import os
 import re
 import shutil
 import struct
@@ -15,6 +19,28 @@ import sys
 from pathlib import Path
 
 from rv_texconv import convert_bmp_to_r2t
+
+# Canonical Re-Volt cup order for playable tracks (excludes non-playable 'frontend' showroom)
+CANONICAL_TRACKS = [
+    "nhood1", "market2", "muse2", "garden1",
+    "toylite", "wild_west1", "toy2", "nhood2",
+    "ship1", "muse1", "market1", "wild_west2", "ship2",
+    "stunts",
+    "nhood1_battle", "markar", "Muse_Bat", "bot_bat",
+]
+
+# Fan-favorite cars first; remaining selectable cars follow alphabetically
+FAVORITE_CARS = [
+    "rc", "adeon", "toyeca", "cougar", "mouse", "volken",
+    "amw", "humma", "sugo", "r5", "fone", "flag", "candy", "gencar",
+]
+
+# Explicit collision-proof ISO-9660 8.3 directory IDs for long track folder names
+ISO_TRACK_ID_MAP = {
+    "wild_west1":    "WWEST1",
+    "wild_west2":    "WWEST2",
+    "nhood1_battle": "NHOODBAT",
+}
 
 
 def find_ci(directory: Path, filename_lower: str) -> Path | None:
@@ -26,25 +52,147 @@ def find_ci(directory: Path, filename_lower: str) -> Path | None:
     return None
 
 
+def find_dir_ci(parent: Path, name_lower: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    for p in parent.iterdir():
+        if p.is_dir() and p.name.lower() == name_lower:
+            return p
+    return None
+
+
 def parse_inf_name(inf_path: Path, fallback: str) -> str:
     text = inf_path.read_text(errors="ignore")
     m = re.search(r"(?im)^\s*NAME\s+['\"]([^'\"]+)['\"]", text)
     return m.group(1).strip() if m else fallback
 
 
-def parse_car_name(params_path: Path, fallback: str) -> str:
+def track_category(track_id: str) -> str:
+    tl = track_id.lower()
+    if tl == "stunts":
+        return "STUNT"
+    if "bat" in tl or tl == "markar":
+        return "BATTLE"
+    return "RACE"
+
+
+def parse_car_meta(params_path: Path, fallback: str) -> tuple[str, float, float, float, str]:
     text = params_path.read_text(errors="ignore")
-    m = re.search(r'(?im)^\s*Name\s+"([^"]+)"', text)
-    return m.group(1).strip() if m else fallback
+    m_nm = re.search(r'(?im)^\s*Name\s+"([^"]+)"', text)
+    m_ts = re.search(r'(?im)^\s*TopSpeed\s+([0-9.]+)', text)
+    m_ac = re.search(r'(?im)^\s*Acc\s+([0-9.]+)', text)
+    m_ms = re.search(r'(?is)BODY\s*\{[^}]*\bMass\s+([0-9.]+)', text)
+    m_tr = re.search(r'(?im)^\s*Trans\s+([0-9]+)', text)
+    name = m_nm.group(1).strip() if m_nm else fallback
+    ts   = float(m_ts.group(1)) if m_ts else 33.5
+    acc  = float(m_ac.group(1)) if m_ac else 5.5
+    mass = float(m_ms.group(1)) if m_ms else 1.5
+    tr   = int(m_tr.group(1)) if m_tr else 0
+    drive = "FWD" if tr == 1 else ("RWD" if tr == 2 else "4WD")
+    return name, ts, acc, mass, drive
 
 
-def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, str, int] | None:
-    tdir = assets_root / "levels" / track_id
-    if not tdir.is_dir():
-        print(f"[WARN] Track folder missing: {tdir}")
+def parse_car_tpage(params_path: Path) -> str | None:
+    text = params_path.read_text(errors="ignore")
+    m = re.search(r'(?im)^\s*TPAGE\s+"([^"]+)"', text)
+    if not m:
+        return None
+    raw = m.group(1).replace("\\", "/")
+    return Path(raw).name.lower()
+
+
+def _tex_job(job: tuple[str, str, str, int, bool]) -> tuple[str, bool]:
+    """Worker: convert BMP -> cached .r2t (reuses build/r2t_cache when unchanged) and copy to ISO stage."""
+    src_s, dst_s, cache_s, max_dim, use_ck = job
+    src = Path(src_s)
+    dst = Path(dst_s)
+    cache = Path(cache_s)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if cache.is_file() and cache.stat().st_size > 16:
+        shutil.copy2(cache, dst)
+        return dst_s, True
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(".tmp")
+    convert_bmp_to_r2t(src, tmp, max_dim=max_dim, use_colorkey=use_ck)
+    tmp.replace(cache)
+    shutil.copy2(cache, dst)
+    return dst_s, False
+
+
+def queue_tex(tex_jobs: list, cache_dir: Path, src: Path, dst: Path, max_dim: int, use_colorkey: bool = True) -> None:
+    st = src.stat()
+    key = f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}|{max_dim}|{int(use_colorkey)}|v2"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    cache_file = cache_dir / f"{digest}.r2t"
+    tex_jobs.append((str(src), str(dst), str(cache_file), max_dim, use_colorkey))
+
+
+def discover_all_tracks(assets_root: Path) -> list[str]:
+    levels_dir = assets_root / "levels"
+    avail = {}
+    for p in sorted(levels_dir.iterdir()):
+        if not p.is_dir():
+            continue
+        dl = p.name.lower()
+        if dl == "frontend":
+            continue
+        if find_ci(p, f"{dl}.w") and find_ci(p, f"{dl}.ncp") and find_ci(p, f"{dl}.inf"):
+            avail[dl] = p.name
+    ordered = []
+    for want in CANONICAL_TRACKS:
+        if want.lower() in avail:
+            ordered.append(avail.pop(want.lower()))
+    for rest in sorted(avail.values()):
+        ordered.append(rest)
+    return ordered
+
+
+def discover_all_cars(assets_root: Path) -> list[str]:
+    cars_dir = assets_root / "cars"
+    avail = {}
+    for p in sorted(cars_dir.iterdir()):
+        if not p.is_dir():
+            continue
+        par = find_ci(p, "parameters.txt")
+        body = find_ci(p, "body.prm")
+        if not (par and body):
+            continue
+        txt = par.read_text(errors="ignore")
+        sel = re.search(r"(?im)^\s*Selectable\s+(\S+)", txt)
+        if sel and sel.group(1).upper() == "FALSE":
+            continue
+        avail[p.name.lower()] = p.name
+    ordered = []
+    for fav in FAVORITE_CARS:
+        if fav.lower() in avail:
+            ordered.append(avail.pop(fav.lower()))
+    for rest in sorted(avail.values()):
+        ordered.append(rest)
+    return ordered
+
+
+def make_iso_track_id(track_id: str, used_ids: set[str]) -> str:
+    tl = track_id.lower()
+    cand = ISO_TRACK_ID_MAP.get(tl, re.sub(r"[^A-Z0-9_]", "", track_id.upper())[:8])
+    if cand not in used_ids:
+        used_ids.add(cand)
+        return cand
+    for n in range(1, 99):
+        alt = f"{cand[:6]}{n:02d}"
+        if alt not in used_ids:
+            used_ids.add(alt)
+            return alt
+    raise RuntimeError(f"Could not allocate unique ISO-9660 8.3 ID for track '{track_id}'")
+
+
+def stage_track(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list,
+                track_id: str, used_ids: set[str]) -> tuple[str, str, str] | None:
+    tdir = find_dir_ci(assets_root / "levels", track_id.lower())
+    if not tdir:
+        print(f"[WARN] Track folder missing: {track_id}")
         return None
 
-    tl = track_id.lower()
+    tl = tdir.name.lower()
     w_src   = find_ci(tdir, f"{tl}.w")
     ncp_src = find_ci(tdir, f"{tl}.ncp")
     inf_src = find_ci(tdir, f"{tl}.inf")
@@ -52,7 +200,7 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
         print(f"[WARN] Track '{track_id}' missing .w/.ncp/.inf, skipping")
         return None
 
-    tid_u = track_id.upper()[:8]
+    tid_u = make_iso_track_id(tdir.name, used_ids)
     dst = iso_root / "LEVELS" / tid_u
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(w_src, dst / "WORLD.W")
@@ -63,7 +211,7 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
     for ch in "abcdefghij":
         bmp = find_ci(tdir, f"{tl}{ch}.bmp")
         if bmp:
-            convert_bmp_to_r2t(bmp, dst / f"TEX_{ch.upper()}.R2T", max_dim=256)
+            queue_tex(tex_jobs, cache_dir, bmp, dst / f"TEX_{ch.upper()}.R2T", max_dim=256, use_colorkey=True)
             tex_count += 1
 
     # Optional 6-sided Skybox (128x128 PSMT8 = only 102 KB total GS VRAM!)
@@ -71,7 +219,7 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
     for side in ("ft", "bk", "lt", "rt", "tp", "bt"):
         sbmp = find_ci(tdir, f"sky_{side}.bmq") or find_ci(tdir, f"sky_{side}.bmp")
         if sbmp:
-            convert_bmp_to_r2t(sbmp, dst / f"SKY_{side.upper()}.R2T", max_dim=128, use_colorkey=False)
+            queue_tex(tex_jobs, cache_dir, sbmp, dst / f"SKY_{side.upper()}.R2T", max_dim=128, use_colorkey=False)
             sky_count += 1
 
     # Optional .fin track instances + unique .prm models + companion .ncp colliders
@@ -94,7 +242,7 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
                     continue
                 seen.add(key)
                 short_u = nm.upper()[:8]
-                # .fin truncates long prop names to 8 chars (e.g. WHITEPOS -> whitepost.prm, BARRIERP -> barrierpole.prm)
+                # .fin truncates long prop names to 8 chars (e.g. WHITEPOS -> whitepost.prm)
                 prm = find_ci(tdir, f"{key}.prm")
                 if not prm:
                     for cand in sorted(tdir.iterdir()):
@@ -121,23 +269,16 @@ def stage_track(assets_root: Path, iso_root: Path, track_id: str) -> tuple[str, 
         has_taz = True
 
     name = parse_inf_name(inf_src, tid_u)
-    print(f"[TRACK] {tid_u:8s} -> '{name}' ({tex_count} tex, sky={sky_count}, inst={inst_models}p/{inst_ncps}c, taz={'Y' if has_taz else 'N'})")
-    return tid_u, name, tex_count
+    cat  = track_category(tdir.name)
+    print(f"[TRACK] {tid_u:8s} ({cat:6s}) -> '{name}' ({tex_count} tex, sky={sky_count}, inst={inst_models}p/{inst_ncps}c, taz={'Y' if has_taz else 'N'})")
+    return tid_u, name, cat
 
 
-def parse_car_tpage(params_path: Path) -> str | None:
-    text = params_path.read_text(errors="ignore")
-    m = re.search(r'(?im)^\s*TPAGE\s+"([^"]+)"', text)
-    if not m:
-        return None
-    raw = m.group(1).replace("\\", "/")
-    return Path(raw).name.lower()
-
-
-def stage_car(assets_root: Path, iso_root: Path, car_id: str) -> tuple[str, str] | None:
-    cdir = assets_root / "cars" / car_id
-    if not cdir.is_dir():
-        print(f"[WARN] Car folder missing: {cdir}")
+def stage_car(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list,
+              car_id: str) -> tuple[str, str, float, float, float, str] | None:
+    cdir = find_dir_ci(assets_root / "cars", car_id.lower())
+    if not cdir:
+        print(f"[WARN] Car folder missing: {car_id}")
         return None
 
     par_src  = find_ci(cdir, "parameters.txt")
@@ -146,7 +287,7 @@ def stage_car(assets_root: Path, iso_root: Path, car_id: str) -> tuple[str, str]
         print(f"[WARN] Car '{car_id}' missing parameters.txt or body.prm, skipping")
         return None
 
-    cid_u = car_id.upper()[:8]
+    cid_u = cdir.name.upper()[:8]
     dst = iso_root / "CARS" / cid_u
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(par_src, dst / "PARAMS.TXT")
@@ -175,11 +316,11 @@ def stage_car(assets_root: Path, iso_root: Path, car_id: str) -> tuple[str, str]
                 car_bmp = p
                 break
     if car_bmp:
-        convert_bmp_to_r2t(car_bmp, dst / "CAR.R2T", max_dim=256, use_colorkey=True)
+        queue_tex(tex_jobs, cache_dir, car_bmp, dst / "CAR.R2T", max_dim=256, use_colorkey=True)
 
-    name = parse_car_name(par_src, cid_u)
-    print(f"[CAR]   {cid_u:8s} -> '{name}' ({w_ok} wheels, tex={'YES' if car_bmp else 'NO'})")
-    return cid_u, name
+    name, ts, acc, mass, drive = parse_car_meta(par_src, cid_u)
+    print(f"[CAR]   {cid_u:8s} ({drive}) -> '{name}' (top={ts:.1f}, acc={acc:.1f}, m={mass:.1f}, w={w_ok})")
+    return cid_u, name, ts, acc, mass, drive
 
 
 def main() -> int:
@@ -189,14 +330,16 @@ def main() -> int:
     ap.add_argument("--elf-name", default="SLHB_000.01")
     ap.add_argument("--iso-root", required=True)
     ap.add_argument("--out-iso", required=True)
-    ap.add_argument("--tracks", default="nhood1,market2,muse2,garden1,ship1", help="Comma-separated track folders")
-    ap.add_argument("--cars", default="rc,adeon,toyeca,cougar,mouse,volken", help="Comma-separated car folders")
+    ap.add_argument("--tracks", default="all", help="Comma-separated track folders or 'all' for all playable tracks")
+    ap.add_argument("--cars", default="all", help="Comma-separated car folders or 'all' for all selectable cars")
+    ap.add_argument("--cache-dir", default="build/r2t_cache", help="Persistent .r2t texture cache directory")
     args = ap.parse_args()
 
     assets_root = Path(args.assets)
     elf_path = Path(args.elf)
     iso_root = Path(args.iso_root)
     out_iso = Path(args.out_iso)
+    cache_dir = Path(args.cache_dir)
 
     if not elf_path.is_file():
         print(f"[ERROR] ELF not found: {elf_path}", file=sys.stderr)
@@ -209,30 +352,52 @@ def main() -> int:
         shutil.rmtree(iso_root)
     iso_root.mkdir(parents=True, exist_ok=True)
     out_iso.parent.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy ELF and write PS2 SYSTEM.CNF
     shutil.copy2(elf_path, iso_root / args.elf_name)
     sys_cnf = f"BOOT2 = cdrom0:\\{args.elf_name};1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"
     (iso_root / "SYSTEM.CNF").write_bytes(sys_cnf.encode("ascii"))
 
-    manifest_lines = ["# RE-VOLT PS2 ENGINE ASSET MANIFEST"]
+    track_list = discover_all_tracks(assets_root) if args.tracks.strip().lower() == "all" \
+        else [x.strip() for x in args.tracks.split(",") if x.strip()]
+    car_list = discover_all_cars(assets_root) if args.cars.strip().lower() == "all" \
+        else [x.strip() for x in args.cars.split(",") if x.strip()]
+
+    tex_jobs: list = []
+    used_track_ids: set[str] = set()
+    manifest_lines = ["# RE-VOLT PS2 ENGINE ASSET MANIFEST v2"]
+
     tracks_added = 0
-    for tid in [x.strip() for x in args.tracks.split(",") if x.strip()]:
-        res = stage_track(assets_root, iso_root, tid)
+    for tid in track_list:
+        res = stage_track(assets_root, iso_root, cache_dir, tex_jobs, tid, used_track_ids)
         if res:
-            manifest_lines.append(f"TRACK|{res[0]}|{res[1]}")
+            manifest_lines.append(f"TRACK|{res[0]}|{res[1]}|{res[2]}")
             tracks_added += 1
 
     cars_added = 0
-    for cid in [x.strip() for x in args.cars.split(",") if x.strip()]:
-        res = stage_car(assets_root, iso_root, cid)
+    for cid in car_list:
+        res = stage_car(assets_root, iso_root, cache_dir, tex_jobs, cid)
         if res:
-            manifest_lines.append(f"CAR|{res[0]}|{res[1]}")
+            manifest_lines.append(f"CAR|{res[0]}|{res[1]}|{res[2]:.1f}|{res[3]:.1f}|{res[4]:.1f}|{res[5]}")
             cars_added += 1
 
     if tracks_added == 0 or cars_added == 0:
         print("[ERROR] Must package at least 1 valid track and 1 valid car!", file=sys.stderr)
         return 1
+
+    # Convert all queued textures in parallel across CPU cores with persistent cache!
+    workers = max(1, min(os.cpu_count() or 4, 8))
+    hits = 0
+    misses = 0
+    print(f"[TEX] Processing {len(tex_jobs)} PSMT8 textures ({workers} workers, cache={cache_dir})...")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+        for _, was_cached in ex.map(_tex_job, tex_jobs):
+            if was_cached:
+                hits += 1
+            else:
+                misses += 1
+    print(f"[TEX] Done: {hits} cached, {misses} newly quantized.")
 
     (iso_root / "ASSETS.TXT").write_bytes(("\r\n".join(manifest_lines) + "\r\n").encode("ascii"))
 

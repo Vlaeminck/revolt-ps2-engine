@@ -23,8 +23,8 @@ ISO_NAME   := REVOLT_PS2.iso
 
 # User-provided external Re-Volt PC assets directory (never committed to repo)
 ASSETS_DIR ?= ..
-TRACKS     ?= nhood1,market2,muse2,garden1,ship1
-CARS       ?= rc,adeon,toyeca,cougar,mouse,volken
+TRACKS     ?= all
+CARS       ?= all
 
 EE_CFLAGS  := -D_EE -std=gnu99 -O2 -G0 -Wall -Wextra -fno-strict-aliasing -mhard-float -fsingle-precision-constant \
               -Isrc -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include -I$(GSKIT)/include
