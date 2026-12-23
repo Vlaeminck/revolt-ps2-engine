@@ -5,11 +5,11 @@
 #include "formats/rv_formats.h"
 #include "physics/rv_physics.h"
 
-#define RV_MAX_RACERS      3
+#define RV_MAX_RACERS      8
 #define RV_MAX_PICKUPS     64
-#define RV_MAX_PROJECTILES 8
-#define RV_MAX_OILS        8
-#define RV_MAX_SHOCKWAVES  4
+#define RV_MAX_PROJECTILES 12
+#define RV_MAX_OILS        10
+#define RV_MAX_SHOCKWAVES  6
 
 typedef enum {
     RV_PWR_NONE      = 0,

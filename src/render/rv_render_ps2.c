@@ -9,11 +9,17 @@
 #include <math.h>
 #include <string.h>
 
-/* Per-tpage STQ batch buffers in EE RAM (16-byte aligned, zero malloc!) */
+/* Compact STQ batch buffers in EE RAM (16-byte aligned, zero malloc!):
+ * Slots 0..9 = track pages TEX_A..J; Slot 10 = shared dynamic slot for Skybox & up to 8 Cars!
+ * Saves >1.2 MB EE RAM vs 32 static batch arrays while preserving full LRU streaming order. */
 #define RV_BATCH_MAX_VERTS 1200 /* 400 triangles per batch flush */
+#define RV_TRACK_BATCHES   10
+#define RV_DYN_BATCH_IDX   10
+#define RV_BATCH_SLOTS     11
 
-static GSPRIMSTQPOINT g_batches[RV_MAX_TPAGES][RV_BATCH_MAX_VERTS] RV_ALIGN(64);
-static int            g_batch_count[RV_MAX_TPAGES];
+static GSPRIMSTQPOINT g_batches[RV_BATCH_SLOTS][RV_BATCH_MAX_VERTS] RV_ALIGN(64);
+static int            g_batch_count[RV_BATCH_SLOTS];
+static int            g_dyn_logical_id = -1;
 
 typedef struct {
     float x, y, z;
@@ -34,31 +40,37 @@ static float             g_sec_hx;
 static float             g_sec_hy;
 static rv_render_stats_t g_stats;
 
-static void flush_tpage(int tpage) {
-    int count = g_batch_count[tpage];
+static void flush_batch_slot(int bslot, int logical_id) {
+    int count = g_batch_count[bslot];
     if (count <= 0) return;
 
     GSGLOBAL *gs = ps2_get_gs_global();
-    GSTEXTURE *tex = rv_vram_get_gs_tex(tpage);
+    GSTEXTURE *tex = rv_vram_acquire_gs_tex(logical_id);
     if (gs && tex) {
-        gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, count, g_batches[tpage]);
+        gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, count, g_batches[bslot]);
     }
-    g_batch_count[tpage] = 0;
+    g_batch_count[bslot] = 0;
 }
 
 void rv_render_flush(void) {
-    for (int t = 0; t < RV_MAX_TPAGES; ++t) {
+    for (int t = 0; t < RV_TRACK_BATCHES; ++t) {
         if (g_batch_count[t] > 0) {
-            flush_tpage(t);
+            flush_batch_slot(t, t);
         }
     }
+    if (g_batch_count[RV_DYN_BATCH_IDX] > 0 && g_dyn_logical_id >= 0) {
+        flush_batch_slot(RV_DYN_BATCH_IDX, g_dyn_logical_id);
+    }
+    g_dyn_logical_id = -1;
 }
 
 void rv_render_begin(const rv_camera_t *cam) {
     memset(&g_stats, 0, sizeof(g_stats));
-    for (int t = 0; t < RV_MAX_TPAGES; ++t) {
+    rv_vram_begin_frame();
+    for (int t = 0; t < RV_BATCH_SLOTS; ++t) {
         g_batch_count[t] = 0;
     }
+    g_dyn_logical_id = -1;
 
     int sw = plat_screen_width();
     int sh = plat_screen_height();
@@ -86,17 +98,27 @@ void rv_render_begin(const rv_camera_t *cam) {
     rv_mat4_look_at_rv(&g_view, cam->eye, cam->target, dh);
 }
 
-static bool sphere_in_frustum(rv_vec3_t center_world, float radius) {
+static bool sphere_in_frustum_dist(rv_vec3_t center_world, float radius, float max_dist, float *out_dist) {
     rv_vec3_t c = rv_mat4_mul_point(&g_view, center_world);
     if (c.z + radius < g_z_near) return false;
-    if (c.z - radius > g_z_far)  return false;
+    float zlim = (max_dist > 0.0f && max_dist < g_z_far) ? max_dist : g_z_far;
+    if (c.z - radius > zlim)     return false;
     if (fabsf(c.x) - radius * g_sec_hx > c.z * g_tan_hx + radius) return false;
     if (fabsf(c.y) - radius * g_sec_hy > c.z * g_tan_hy + radius) return false;
+    if (out_dist) *out_dist = c.z;
     return true;
+}
+
+static bool sphere_in_frustum(rv_vec3_t center_world, float radius) {
+    return sphere_in_frustum_dist(center_world, radius, g_z_far, NULL);
 }
 
 bool rv_render_sphere_visible(rv_vec3_t center_world, float radius) {
     return sphere_in_frustum(center_world, radius);
+}
+
+bool rv_render_sphere_visible_dist(rv_vec3_t center_world, float radius, float max_dist, float *out_dist) {
+    return sphere_in_frustum_dist(center_world, radius, max_dist, out_dist);
 }
 
 static rv_clip_vtx_t lerp_vtx(const rv_clip_vtx_t *a, const rv_clip_vtx_t *b, float t) {
@@ -193,22 +215,34 @@ static void emit_projected_tri_bias(const rv_clip_vtx_t *v0,
         }
     }
 
-    /* 24-bit hyperbolic GS Z (higher = closer to camera) + optional decal bias */
-    int iz0 = (int)(g_z_near * q0 * 16777000.0f) + z_bias;
-    int iz1 = (int)(g_z_near * q1 * 16777000.0f) + z_bias;
-    int iz2 = (int)(g_z_near * q2 * 16777000.0f) + z_bias;
-    iz0 = RV_CLAMP(iz0, 16, 16777000);
-    iz1 = RV_CLAMP(iz1, 16, 16777000);
-    iz2 = RV_CLAMP(iz2, 16, 16777000);
+    /* 24-bit hyperbolic GS Z (higher = closer to camera); z_bias == -1 forces skybox far depth iz=1! */
+    int iz0, iz1, iz2;
+    if (z_bias == -1) {
+        iz0 = 1; iz1 = 1; iz2 = 1;
+    } else {
+        iz0 = (int)(g_z_near * q0 * 16777000.0f) + z_bias;
+        iz1 = (int)(g_z_near * q1 * 16777000.0f) + z_bias;
+        iz2 = (int)(g_z_near * q2 * 16777000.0f) + z_bias;
+        iz0 = RV_CLAMP(iz0, 16, 16777000);
+        iz1 = RV_CLAMP(iz1, 16, 16777000);
+        iz2 = RV_CLAMP(iz2, 16, 16777000);
+    }
 
     GSGLOBAL *gs = ps2_get_gs_global();
     if (!gs) return;
 
     if (tpage >= 0 && tpage < RV_MAX_TPAGES && rv_vram_slot_valid(tpage)) {
-        if (g_batch_count[tpage] + 3 > RV_BATCH_MAX_VERTS) {
-            flush_tpage(tpage);
+        int bslot = (tpage < RV_TRACK_BATCHES) ? tpage : RV_DYN_BATCH_IDX;
+        if (bslot == RV_DYN_BATCH_IDX && g_dyn_logical_id != tpage) {
+            if (g_batch_count[RV_DYN_BATCH_IDX] > 0 && g_dyn_logical_id >= 0) {
+                flush_batch_slot(RV_DYN_BATCH_IDX, g_dyn_logical_id);
+            }
+            g_dyn_logical_id = tpage;
         }
-        GSPRIMSTQPOINT *dst = &g_batches[tpage][g_batch_count[tpage]];
+        if (g_batch_count[bslot] + 3 > RV_BATCH_MAX_VERTS) {
+            flush_batch_slot(bslot, tpage);
+        }
+        GSPRIMSTQPOINT *dst = &g_batches[bslot][g_batch_count[bslot]];
         const rv_clip_vtx_t *vs[3] = { v0, v1, v2 };
         const float sxs[3] = { sx0, sx1, sx2 };
         const float sys[3] = { sy0, sy1, sy2 };
@@ -227,7 +261,7 @@ static void emit_projected_tri_bias(const rv_clip_vtx_t *v0,
             dst[k].stq.tag     = GS_ST;
             dst[k].xyz2        = vertex_to_XYZ2(gs, sxs[k], sys[k], izs[k]);
         }
-        g_batch_count[tpage] += 3;
+        g_batch_count[bslot] += 3;
     } else {
         uint32_t c0 = rv_rgba((uint8_t)v0->r, (uint8_t)v0->g, (uint8_t)v0->b, (uint8_t)v0->a);
         uint32_t c1 = rv_rgba((uint8_t)v1->r, (uint8_t)v1->g, (uint8_t)v1->b, (uint8_t)v1->a);
@@ -330,12 +364,21 @@ void rv_render_skybox(const rv_camera_t *cam) {
         {0.005f, 0.005f}, {0.995f, 0.005f}, {0.995f, 0.995f}, {0.005f, 0.995f}
     };
 
+    static const float FACE_DIR[6][3] = {
+        { 0, 0, 1 }, { 0, 0, -1 }, { -1, 0, 0 }, { 1, 0, 0 }, { 0, -1, 0 }, { 0, 1, 0 }
+    };
+    rv_vec3_t cam_fwd = rv_v3_norm(rv_v3_sub(cam->target, cam->eye));
+
     plat_set_ztest(false);
     rv_clip_vtx_t pin[4], pout[12];
 
     for (int f = 0; f < 6; ++f) {
         int slot = RV_TPAGE_SKY_FT + f;
         if (!rv_vram_slot_valid(slot)) continue;
+
+        /* Directional Skybox Culling: skip faces behind the camera (0 DMA, 0 tris!) */
+        float face_dot = FACE_DIR[f][0] * cam_fwd.x + FACE_DIR[f][1] * cam_fwd.y + FACE_DIR[f][2] * cam_fwd.z;
+        if (face_dot < -0.58f) continue;
 
         int behind = 0;
         for (int k = 0; k < 4; ++k) {
@@ -352,10 +395,13 @@ void rv_render_skybox(const rv_camera_t *cam) {
         }
         if (behind == 4) continue;
         int on = clip_poly_frustum(pin, 4, pout);
+        if (on < 3) continue;
+        g_stats.sky_faces_drawn++;
         for (int k = 1; k + 1 < on; ++k) {
-            emit_projected_tri(&pout[0], &pout[k], &pout[k + 1], slot, true);
+            emit_projected_tri_bias(&pout[0], &pout[k], &pout[k + 1], slot, true, -1);
         }
-        flush_tpage(slot);
+        flush_batch_slot(RV_DYN_BATCH_IDX, slot);
+        g_dyn_logical_id = -1;
     }
 
     plat_set_ztest(true);

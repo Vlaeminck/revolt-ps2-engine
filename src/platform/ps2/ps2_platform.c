@@ -23,11 +23,15 @@ static bool g_pad_opened = false;
 static bool g_pad_analog_req = false;
 static uint32_t g_prev_buttons = 0;
 
-static uint64_t g_last_frame_us = 0;
-static float    g_dt_sec        = 1.0f / 60.0f;
-static float    g_fps_smooth    = 60.0f;
-static uint64_t g_fps_window_us = 0;
-static int      g_fps_frames    = 0;
+static uint64_t g_last_frame_us  = 0;
+static float    g_dt_sec         = 1.0f / 60.0f;
+static float    g_fps_smooth     = 60.0f;
+static uint64_t g_fps_window_us  = 0;
+static int      g_fps_frames     = 0;
+static uint32_t g_last_gif_used  = 0;
+static uint32_t g_last_gif_total = 2u * 1024u * 1024u;
+static float    g_last_exec_ms   = 0.0f;
+static float    g_last_vsync_ms  = 0.0f;
 
 GSGLOBAL *ps2_get_gs_global(void) {
     return g_gs;
@@ -45,6 +49,16 @@ float plat_get_fps(void) {
 
 float plat_get_dt(void) {
     return g_dt_sec;
+}
+
+void plat_get_gif_queue_usage(uint32_t *out_used, uint32_t *out_total) {
+    if (out_used)  *out_used  = g_last_gif_used;
+    if (out_total) *out_total = g_last_gif_total;
+}
+
+void plat_get_gs_timings_ms(float *out_exec_ms, float *out_vsync_ms) {
+    if (out_exec_ms)  *out_exec_ms  = g_last_exec_ms;
+    if (out_vsync_ms) *out_vsync_ms = g_last_vsync_ms;
 }
 
 int plat_screen_width(void) {
@@ -134,10 +148,27 @@ void plat_begin_frame(uint32_t clear_rgba) {
 
 void plat_end_frame(void) {
     if (!g_gs) return;
-    gsKit_queue_exec(g_gs);
-    gsKit_sync_flip(g_gs);
 
-    uint64_t now = plat_get_time_us();
+    /* Snapshot exact GIF DMA Os_Queue usage right before gsKit_queue_exec resets it! */
+    if (g_gs->Os_Queue) {
+        int db = g_gs->Os_Queue->dbuf & 1;
+        uintptr_t base = (uintptr_t)g_gs->Os_Queue->pool[db];
+        uintptr_t cur  = (uintptr_t)g_gs->Os_Queue->pool_cur;
+        uintptr_t maxp = (uintptr_t)g_gs->Os_Queue->pool_max[db];
+        g_last_gif_used  = (cur >= base)  ? (uint32_t)(cur - base)  : 0u;
+        g_last_gif_total = (maxp >= base) ? (uint32_t)(maxp - base) : (2u * 1024u * 1024u);
+    }
+
+    uint64_t t0 = plat_get_time_us();
+    gsKit_queue_exec(g_gs);
+    uint64_t t1 = plat_get_time_us();
+    gsKit_sync_flip(g_gs);
+    uint64_t t2 = plat_get_time_us();
+
+    g_last_exec_ms  = (t1 >= t0) ? ((float)(t1 - t0) * 0.001f) : 0.0f;
+    g_last_vsync_ms = (t2 >= t1) ? ((float)(t2 - t1) * 0.001f) : 0.0f;
+
+    uint64_t now = t2;
     uint64_t diff = (now >= g_last_frame_us) ? (now - g_last_frame_us) : 16667ULL;
     g_last_frame_us = now;
 

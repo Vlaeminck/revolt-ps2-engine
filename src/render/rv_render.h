@@ -18,6 +18,7 @@ typedef struct {
     uint32_t meshes_visible;
     uint32_t tris_submitted;
     uint32_t tris_clipped;
+    uint32_t sky_faces_drawn;
 } rv_render_stats_t;
 
 /* Special forced_tpage values for rv_render_mesh_transformed() */
@@ -30,6 +31,7 @@ void rv_render_world(const rv_world_t *world);
 void rv_render_mesh_transformed(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx, int forced_tpage);
 void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t p3, uint32_t rgba);
 bool rv_render_sphere_visible(rv_vec3_t center_world, float radius);
+bool rv_render_sphere_visible_dist(rv_vec3_t center_world, float radius, float max_dist, float *out_dist);
 void rv_render_flush(void);
 
 const rv_render_stats_t *rv_render_get_stats(void);

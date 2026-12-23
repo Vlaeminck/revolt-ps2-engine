@@ -4,6 +4,7 @@
 #include "common/rv_types.h"
 #include "common/rv_math.h"
 #include "common/rv_arena.h"
+#include "common/rv_profiler.h"
 #include "platform/platform.h"
 #include "platform/ps2/ps2_audio.h"
 #include "formats/rv_formats.h"
@@ -75,12 +76,15 @@ static int              g_car_count   = 0;
 static int  g_sel_track = 0;
 static int  g_sel_car   = 0;
 static rv_handling_mode_t g_handling_mode = RV_HANDLING_ARCADE;
-static bool g_enable_ai  = true; /* Toggle < 2 AI | SOLO > in menu */
+static int  g_ai_preset  = 2;    /* 0=SOLO, 1=2 AI, 2=5 AI (6 cars, default), 3=7 AI (FULL 8) */
 static int  g_menu_row   = 0;    /* 0=Track, 1=Car, 2=Mode, 3=Opponents, 4=Start */
-static bool g_show_debug = true;
+static int  g_hud_mode   = 2;    /* 0=OFF, 1=COMPACT, 2=HW PROFILER (Select cycles!) */
 static int  g_cam_mode   = 0;
 static bool g_prev_look_back = false;
 static float g_cam_toast_timer = 0.0f;
+static rv_hw_prof_t g_prof;
+static float        g_fps_min_window = 60.0f;
+static float        g_fps_min_timer  = 0.0f;
 
 /* Active race assets */
 static rv_track_inf_t  g_inf;
@@ -267,7 +271,7 @@ static bool load_racer_car(int racer_idx, int car_idx, int vram_slot) {
     if (cbuf && sz > 0) {
         rv_tex_t ctex;
         if (rv_parse_r2t(cbuf, sz, &g_level_arena, &ctex)) {
-            if (rv_vram_upload_slot(vram_slot, &ctex)) {
+            if (rv_vram_register_tex(vram_slot, &ctex)) {
                 g_tpages_loaded++;
             }
         }
@@ -275,21 +279,29 @@ static bool load_racer_car(int racer_idx, int car_idx, int vram_slot) {
     return true;
 }
 
-static int pick_ai_car(int player_car, int exclude_car, int offset_seed) {
+static int pick_ai_car_multi(int player_car, const int *used_cars, int used_count, int seed) {
     if (g_car_count <= 1) return 0;
     int p_rating = g_cars[player_car].rating;
-    /* First try matching rating tier (skip player & duplicate) */
     for (int pass = 0; pass < 3; ++pass) {
         int max_diff = (pass == 0) ? 0 : ((pass == 1) ? 1 : 99);
         for (int i = 0; i < g_car_count; ++i) {
-            int idx = (player_car + 1 + offset_seed + i) % g_car_count;
-            if (idx == player_car || idx == exclude_car) continue;
+            int idx = (player_car + 1 + seed * 3 + i) % g_car_count;
+            bool dup = false;
+            for (int u = 0; u < used_count; ++u) {
+                if (used_cars[u] == idx) { dup = true; break; }
+            }
+            if (dup) continue;
             if (abs(g_cars[idx].rating - p_rating) <= max_diff) {
                 return idx;
             }
         }
     }
-    return (player_car + 1 + offset_seed) % g_car_count;
+    return (player_car + 1 + seed) % g_car_count;
+}
+
+static int ai_count_for_preset(int preset) {
+    static const int COUNTS[4] = { 0, 2, 5, 7 };
+    return COUNTS[RV_CLAMP(preset, 0, 3)];
 }
 
 static bool load_misc_prm(const char *rel_path, rv_prm_t *out) {
@@ -351,8 +363,8 @@ static bool load_race_assets(int track_idx, int car_idx) {
         return false;
     }
 
-    /* 4. Track PSMT8 textures + optional 6-sided Skybox -> GS VRAM */
-    draw_loading_screen("UPLOADING PSMT8 TEXTURES & SKYBOX TO VRAM...");
+    /* 4. Register Track PSMT8 textures + optional 6-sided Skybox into Dynamic VRAM LRU Cache */
+    draw_loading_screen("REGISTERING TEXTURES & SKYBOX IN VRAM LRU...");
     for (int p = 0; p < 10; ++p) {
         char letter = (char)('A' + p);
         snprintf(path, sizeof(path), "LEVELS/%s/TEX_%c.R2T", tid, letter);
@@ -360,7 +372,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
         if (tbuf && sz > 0) {
             rv_tex_t tex;
             if (rv_parse_r2t(tbuf, sz, &g_level_arena, &tex)) {
-                if (rv_vram_upload_slot(p, &tex)) g_tpages_loaded++;
+                if (rv_vram_register_tex(p, &tex)) g_tpages_loaded++;
             }
         }
     }
@@ -373,7 +385,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
         if (sbuf && sz > 0) {
             rv_tex_t stex;
             if (rv_parse_r2t(sbuf, sz, &g_level_arena, &stex)) {
-                if (rv_vram_upload_slot(RV_TPAGE_SKY_FT + s, &stex)) sky_ok++;
+                if (rv_vram_register_tex(RV_TPAGE_SKY_FT + s, &stex)) sky_ok++;
             }
         }
     }
@@ -429,30 +441,40 @@ static bool load_race_assets(int track_idx, int car_idx) {
     g_has_wbomb    = load_misc_prm("MISC/WBOMB.PRM",    &g_mdl_wbomb);
     g_has_star     = load_misc_prm("MISC/STAR.PRM",     &g_mdl_star);
 
-    /* 5. Load Player Car + 2 AI Opponents (when enabled) */
-    draw_loading_screen(g_enable_ai ? "LOADING PLAYER + 2 AI RC CARS..." : "LOADING RC CAR & SUSPENSION...");
-    if (!load_racer_car(0, car_idx, RV_TPAGE_CAR)) {
+    /* 5. Load Player Car + up to 7 AI Opponents (all streamed through fixed GS VRAM LRU pool!) */
+    int want_ai = ai_count_for_preset(g_ai_preset);
+    if (want_ai > RV_MAX_RACERS - 1) want_ai = RV_MAX_RACERS - 1;
+    char lmsg[80];
+    snprintf(lmsg, sizeof(lmsg), (want_ai > 0) ? "LOADING %d RC CARS INTO EE RAM + VRAM LRU..." : "LOADING RC CAR & SUSPENSION...", want_ai + 1);
+    draw_loading_screen(lmsg);
+
+    if (!load_racer_car(0, car_idx, RV_TPAGE_CAR_BASE)) {
         snprintf(g_status_msg, sizeof(g_status_msg), "ERR: LOAD CAR %s", g_cars[car_idx].id);
         return false;
     }
     g_racer_count = 1;
 
-    if (g_enable_ai && g_car_count > 1) {
-        int ai0_idx = pick_ai_car(car_idx, -1, 0);
-        int ai1_idx = pick_ai_car(car_idx, ai0_idx, 3);
-        if (load_racer_car(1, ai0_idx, RV_TPAGE_CAR_AI0)) g_racer_count++;
-        if (load_racer_car(g_racer_count, ai1_idx, RV_TPAGE_CAR_AI1)) g_racer_count++;
+    int used_cars[RV_MAX_RACERS];
+    used_cars[0] = car_idx;
+    if (want_ai > 0 && g_car_count > 1) {
+        for (int a = 0; a < want_ai && g_racer_count < RV_MAX_RACERS; ++a) {
+            int ai_car = pick_ai_car_multi(car_idx, used_cars, g_racer_count, a);
+            if (load_racer_car(g_racer_count, ai_car, RV_TPAGE_CAR_BASE + g_racer_count)) {
+                used_cars[g_racer_count] = ai_car;
+                g_racer_count++;
+            }
+        }
     }
 
-    /* Place racers on starting grid (2 AI rivals slightly ahead left/right so action starts immediately!) */
+    /* Staggered 2x4 Re-Volt starting grid (AI rivals ahead left/right so action starts immediately!) */
     float yaw = g_inf.start_rot * RV_TWO_PI;
     rv_vec3_t fwd   = rv_v3(sinf(yaw), 0.0f, cosf(yaw));
     rv_vec3_t right = rv_v3(cosf(yaw), 0.0f, -sinf(yaw));
 
-    static const float GRID_FWD[3]   = {   0.0f,  105.0f,  165.0f };
-    static const float GRID_RIGHT[3] = {   0.0f,  -54.0f,   54.0f };
-    static const float AI_BIAS[3]    = {   0.0f,  -0.16f,   0.16f };
-    static const float AI_SKILL[3]   = {   1.0f,   0.92f,   0.98f };
+    static const float GRID_FWD[8]   = {   0.0f,  95.0f, 155.0f, 220.0f, 280.0f, 345.0f, 405.0f, 470.0f };
+    static const float GRID_RIGHT[8] = {   0.0f, -54.0f,  54.0f, -54.0f,  54.0f, -54.0f,  54.0f,   0.0f };
+    static const float AI_BIAS[8]    = {   0.0f, -0.18f,  0.18f, -0.10f,  0.10f, -0.22f,  0.22f,  0.00f };
+    static const float AI_SKILL[8]   = {   1.0f,  0.90f,  0.95f,  0.92f,  0.98f,  0.88f,  0.96f,  1.01f };
 
     for (int c = 0; c < g_racer_count; ++c) {
         rv_vec3_t sp = rv_v3_add(g_inf.start_pos,
@@ -464,6 +486,11 @@ static bool load_race_assets(int track_idx, int car_idx) {
             rv_ai_init(&g_racer_ai[c], &g_fan, sp, AI_BIAS[c], AI_SKILL[c]);
         }
     }
+
+    memset(&g_prof, 0, sizeof(g_prof));
+    g_prof.fps_min   = 60.0f;
+    g_fps_min_window = 60.0f;
+    g_fps_min_timer  = 0.0f;
 
     rv_weapons_init(&g_weapons, &g_fob);
 
@@ -576,14 +603,18 @@ static void record_car_skidmarks(int racer_idx) {
     }
 }
 
-static void render_racer_complete(int idx, bool hide_body) {
+static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
     const rv_car_state_t    *car = &g_racer_phys[idx];
     const rv_car_params_t   *par = &g_racer_params[idx];
     const rv_racer_visual_t *vis = &g_racer_vis[idx];
 
-    if (idx > 0 && !rv_render_sphere_visible(car->pos, 110.0f)) {
-        return;
+    float cam_dist = 0.0f;
+    if (idx > 0 && !rv_render_sphere_visible_dist(car->pos, 110.0f, max_dist, &cam_dist)) {
+        return false;
     }
+
+    /* Car Distance LOD (NFSU2-style): distant AI cars (>1350u) draw body + 4 wheels only! */
+    bool high_detail = (idx == 0) || (cam_dist <= 1350.0f);
 
     if (!hide_body) {
         rv_mat4_t body_mtx;
@@ -596,6 +627,8 @@ static void render_racer_complete(int idx, bool hide_body) {
                 rv_car_build_wheel_matrix(car, par, w, &wm);
                 rv_render_mesh_transformed(&vis->wheels[w].mesh, &wm, vis->vram_slot);
             }
+            if (!high_detail) continue;
+
             /* Suspension Arms / Axles (e.g. RC Bandit axle.prm) */
             int am = par->axle_model[w];
             if (am >= 5 && am <= 16 && vis->has_sub[am - 5]) {
@@ -623,7 +656,8 @@ static void render_racer_complete(int idx, bool hide_body) {
         }
 
         /* Animated Spinner (Sarge radar, Panga head, Clockwork wind-up key) */
-        if (par->spinner_model >= 5 && par->spinner_model <= 16 && vis->has_sub[par->spinner_model - 5]) {
+        if (high_detail && par->spinner_model >= 5 && par->spinner_model <= 16 &&
+            vis->has_sub[par->spinner_model - 5]) {
             rv_mat4_t spn;
             if (rv_car_build_spinner_matrix(car, par, &spn)) {
                 rv_render_mesh_transformed(&vis->sub_models[par->spinner_model - 5].mesh, &spn, vis->vram_slot);
@@ -631,7 +665,7 @@ static void render_racer_complete(int idx, bool hide_body) {
         }
 
         /* Flexible 3-Segment RC Whip Antenna (Aerial.m + red/white Aerialt.m tip!) */
-        if (par->has_aerial && g_has_aerial) {
+        if (high_detail && par->has_aerial && g_has_aerial) {
             rv_mat4_t segs[3], tip;
             if (rv_car_build_aerial_matrices(car, par, segs, &tip)) {
                 for (int s = 0; s < 3; ++s) {
@@ -656,6 +690,7 @@ static void render_racer_complete(int idx, bool hide_body) {
             rv_render_mesh_transformed(&g_mdl_star.mesh, &sm, RV_TPAGE_UNTEXTURED);
         }
     }
+    return true;
 }
 
 static void render_pickups_and_weapons(void) {
@@ -796,7 +831,8 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
                 ? RV_HANDLING_SIMULATION : RV_HANDLING_ARCADE;
             ps2_audio_play_beep(740.0f, 0.04f);
         } else if (g_menu_row == 3) {
-            g_enable_ai = !g_enable_ai;
+            int step = (delta > 0) ? 1 : -1;
+            g_ai_preset = (g_ai_preset + step + 4) % 4;
             ps2_audio_play_beep(780.0f, 0.04f);
         }
     }
@@ -814,9 +850,9 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     /* Header banner */
     plat_draw_rect(32.0f, 16.0f, 576.0f, 54.0f, rv_rgba(22, 38, 76, 230));
     plat_draw_rect(32.0f, 66.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
-    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.5");
+    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.6");
     plat_draw_text(48.0f, 48.0f, 0.98f, rv_rgba(165, 220, 255, 255),
-                   "6-DOF RC PHYSICS + ANTENNAS + SKIDS + POWER-UPS + 2 AI");
+                   "DYNAMIC GS VRAM LRU STREAMING (8 CARS) + HW PROFILER");
 
     /* Selection box (5 rows: Track, Car + Stats, Mode, Opponents, Start) */
     plat_draw_rect(40.0f, 76.0f, 560.0f, 238.0f, rv_rgba(0, 0, 0, 180));
@@ -861,8 +897,14 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
                    "MODE      : < %s >", mode_lbl);
     plat_draw_text(60.0f, 214.0f, 0.92f, rv_rgba(160, 225, 255, 255), "%s", mode_desc);
 
-    plat_draw_text(60.0f, 243.0f, 1.3f, (g_menu_row == 3) ? c_hi : c_dim,
-                   "OPPONENTS : < %s >", g_enable_ai ? "2 AI RIVALS + PICKUPS" : "SOLO PRACTICE");
+    static const char *AI_LABELS[4] = {
+        "SOLO PRACTICE",
+        "2 AI RIVALS (3 CARS)",
+        "5 AI RIVALS (6 CARS)",
+        "7 AI FULL GRID (8 CARS)"
+    };
+    plat_draw_text(60.0f, 243.0f, 1.25f, (g_menu_row == 3) ? c_hi : c_dim,
+                   "OPPONENTS : < %s >", AI_LABELS[RV_CLAMP(g_ai_preset, 0, 3)]);
 
     plat_draw_text(196.0f, 280.0f, 1.8f, (g_menu_row == 4) ? c_hi : rv_rgba(140, 255, 160, 255),
                    "START RACE [X]");
@@ -891,7 +933,8 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         return;
     }
     if (pad->pressed & RV_BTN_SELECT) {
-        g_show_debug = !g_show_debug;
+        g_hud_mode = (g_hud_mode + 1) % 3; /* 0=OFF, 1=COMPACT, 2=HW PROFILER */
+        ps2_audio_play_beep(600.0f + 120.0f * (float)g_hud_mode, 0.04f);
     }
     if (pad->pressed & RV_BTN_R1) {
         g_cam_mode = (g_cam_mode + 1) % 3;
@@ -933,7 +976,8 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         wpn_sfx |= rv_weapons_fire(&g_weapons, 0, g_racer_phys, g_racer_params, g_racer_count);
     }
 
-    /* Step Player + 2 AI cars through the EXACT SAME 6-DOF physics engine! */
+    /* Step Player + up to 7 AI cars through the EXACT SAME 6-DOF physics engine! */
+    uint64_t t_phys0 = plat_get_time_us();
     rv_inst_colliders_t inst_cols = { &g_fin, g_inst_ncps, g_inst_model_count };
     rv_car_step(&g_racer_phys[0], &g_racer_params[0], &g_ncp, &inst_cols, &p_in, dt);
     record_car_skidmarks(0);
@@ -963,6 +1007,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     rv_car_params_t *ppar = &g_racer_params[0];
 
     rv_chase_cam_update(&g_cam, pcar, &g_ncp, &inst_cols, g_cam_mode, look_back, dt);
+    uint64_t t_phys1 = plat_get_time_us();
 
     /* Audio engine (Electric vs Glow timbre) + collision & power-up SFX */
     if (pcar->collision_impulse > 160.0f) {
@@ -982,6 +1027,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         ps2_audio_play_sweep(300.0f, 180.0f, 0.12f);
     }
     ps2_audio_update(pcar->engine_rpm_norm, true, ppar->car_class, pcar->turbo_timer > 0.0f);
+    uint64_t t_aud1 = plat_get_time_us();
 
     /* Track progress & lap timing */
     g_lap_time += dt;
@@ -1022,7 +1068,8 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         }
     }
 
-    /* ---- 3D Render Pass (GS 640x448 PSMCT16S + PSMZ24) ---- */
+    /* ---- 3D Render Pass (GS 640x448 PSMCT16S + PSMZ24 + Dynamic VRAM LRU!) ---- */
+    uint64_t t_ren0 = plat_get_time_us();
     uint32_t sky_col = rv_rgba(g_inf.fog_color[0], g_inf.fog_color[1], g_inf.fog_color[2], 255);
     plat_begin_frame(sky_col);
     plat_set_ztest(true);
@@ -1041,7 +1088,8 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     }
     rv_render_world(&g_world);
 
-    /* Render visible .fin track instances */
+    /* Render visible .fin track instances with NFSU2-style distance + size culling! */
+    int props_vis = 0;
     for (int32_t i = 0; i < g_fin.count; ++i) {
         const rv_instance_t *it = &g_fin.items[i];
         if (it->model_idx < 0 || it->model_idx >= g_inst_model_count) continue;
@@ -1052,7 +1100,10 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         mtx.m[1][0] = it->rot[1]; mtx.m[1][1] = it->rot[4]; mtx.m[1][2] = it->rot[7]; mtx.m[1][3] = it->pos.y;
         mtx.m[2][0] = it->rot[2]; mtx.m[2][1] = it->rot[5]; mtx.m[2][2] = it->rot[8]; mtx.m[2][3] = it->pos.z;
         rv_vec3_t world_center = rv_mat4_mul_point(&mtx, im->bound_center);
-        if (!rv_render_sphere_visible(world_center, im->bound_radius + 120.0f)) continue;
+        float prop_max_d = (im->bound_radius < 45.0f) ? 3600.0f
+                         : ((im->bound_radius < 160.0f) ? 7800.0f : rcam.z_far);
+        if (!rv_render_sphere_visible_dist(world_center, im->bound_radius + 100.0f, prop_max_d, NULL)) continue;
+        props_vis++;
         rv_render_mesh_transformed(im, &mtx, RV_TPAGE_USE_MESH);
     }
 
@@ -1060,20 +1111,59 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     rv_render_flush();
 
     /* Dynamic 3D Tire Skidmarks */
+    int skids_active = 0;
     for (int i = 0; i < RV_MAX_SKIDS; ++i) {
         const rv_skid_seg_t *sk = &g_skids[i];
         if (!sk->active) continue;
+        skids_active++;
         rv_render_quad_3d_flat(sk->p[0], sk->p[1], sk->p[2], sk->p[3], sk->rgba);
     }
 
     /* Pickups, Projectiles, Oil Slicks & Shockwaves */
     render_pickups_and_weapons();
 
-    /* Complete RC Cars (Player + 2 AI rivals with axles, springs, pins & flexible whip antennas!) */
+    /* Complete RC Cars (up to 8 racers! Streamed through VRAM LRU + Distance LOD!) */
+    int cars_vis = 0;
     for (int c = 0; c < g_racer_count; ++c) {
-        render_racer_complete(c, (c == 0 && g_cam_mode == 1));
+        if (render_racer_complete(c, (c == 0 && g_cam_mode == 1), rcam.z_far)) {
+            cars_vis++;
+        }
     }
     rv_render_flush();
+    uint64_t t_ren1 = plat_get_time_us();
+
+    /* Update real PS2 Hardware Profiler metrics (EMA smoothed for clean TV readability) */
+    {
+        float cur_phys = (float)(t_phys1 - t_phys0) * 0.001f;
+        float cur_aud  = (float)(t_aud1  - t_phys1) * 0.001f;
+        float cur_ren  = (float)(t_ren1  - t_ren0)  * 0.001f;
+        float gs_exec = 0.0f, vsync_w = 0.0f;
+        plat_get_gs_timings_ms(&gs_exec, &vsync_w);
+        uint32_t gq_used = 0, gq_tot = 2u * 1024u * 1024u;
+        plat_get_gif_queue_usage(&gq_used, &gq_tot);
+
+        float a = 0.14f;
+        g_prof.phys_ms       += (cur_phys - g_prof.phys_ms)       * a;
+        g_prof.audio_ms      += (cur_aud  - g_prof.audio_ms)      * a;
+        g_prof.render_ee_ms  += (cur_ren  - g_prof.render_ee_ms)  * a;
+        g_prof.gs_exec_ms    += (gs_exec  - g_prof.gs_exec_ms)    * a;
+        g_prof.vsync_wait_ms += (vsync_w  - g_prof.vsync_wait_ms) * a;
+        g_prof.frame_ms       = g_prof.phys_ms + g_prof.audio_ms + g_prof.render_ee_ms + g_prof.gs_exec_ms + g_prof.vsync_wait_ms;
+        float busy_ms         = g_prof.phys_ms + g_prof.audio_ms + g_prof.render_ee_ms + g_prof.gs_exec_ms;
+        g_prof.ee_busy_pct    = RV_CLAMP((busy_ms / 16.667f) * 100.0f, 0.0f, 199.0f);
+        g_prof.gif_q_used     = gq_used;
+        g_prof.gif_q_total    = gq_tot;
+        if (gq_used > g_prof.gif_q_peak) g_prof.gif_q_peak = gq_used;
+
+        float inst_fps = (dt > 0.002f) ? (1.0f / dt) : 60.0f;
+        if (inst_fps < g_fps_min_window) g_fps_min_window = inst_fps;
+        g_fps_min_timer += dt;
+        if (g_fps_min_timer >= 2.0f) {
+            g_prof.fps_min   = g_fps_min_window;
+            g_fps_min_window = plat_get_fps();
+            g_fps_min_timer  = 0.0f;
+        }
+    }
 
     /* ---- 2D HUD Pass ---- */
     char cur_t[24], best_t[24];
@@ -1150,20 +1240,92 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     plat_draw_rect(434.0f, 406.0f, bar_w,  8.0f,
                    (pcar->turbo_timer > 0.0f) ? rv_rgba(90, 235, 255, 255) : rv_rgba(50, 240, 100, 255));
 
-    /* Top-right toggleable hardware debug overlay (Select) */
-    if (g_show_debug) {
+    /* Top-right toggleable PS2 Hardware Monitor (Select cycles: OFF -> COMPACT -> HW PROFILER) */
+    if (g_hud_mode == 1) {
         const rv_render_stats_t *st = rv_render_get_stats();
+        const rv_vram_stats_t   *vs = rv_vram_get_stats();
         plat_draw_rect(342.0f, 20.0f, 270.0f, 78.0f, rv_rgba(0, 0, 0, 165));
         plat_draw_text(350.0f, 26.0f, 1.25f, rv_rgba(120, 255, 160, 255),
-                       "FPS: %.1f  TRIS: %u", plat_get_fps(), st->tris_submitted);
-        plat_draw_text(350.0f, 42.0f, 1.15f, rv_rgba(210, 230, 255, 255),
-                       "MESH:%u/%u AI:%d", st->meshes_visible, st->meshes_tested, g_racer_count - 1);
-        plat_draw_text(350.0f, 58.0f, 1.15f, rv_rgba(255, 210, 120, 255),
+                       "FPS:%.1f  EE:%2.0f%%  TRIS:%u", plat_get_fps(), g_prof.ee_busy_pct, st->tris_submitted);
+        plat_draw_text(350.0f, 42.0f, 1.1f, rv_rgba(210, 230, 255, 255),
+                       "MESH:%u/%u CARS:%d/%d", st->meshes_visible, st->meshes_tested, cars_vis, g_racer_count);
+        plat_draw_text(350.0f, 58.0f, 1.1f, rv_rgba(255, 210, 120, 255),
                        "EE:%.1fM  GS:%u/4096K",
                        (float)g_level_arena.used / (1024.0f * 1024.0f),
                        rv_vram_used_bytes() / 1024u);
-        plat_draw_text(350.0f, 74.0f, 1.15f, rv_rgba(190, 200, 215, 255),
-                       "POS:%.0f,%.0f,%.0f", pcar->pos.x, pcar->pos.y, pcar->pos.z);
+        plat_draw_text(350.0f, 74.0f, 1.1f, rv_rgba(165, 235, 255, 255),
+                       "LRU H:%u M:%u DMA:%uK/F",
+                       vs->frame_hits, vs->frame_misses, vs->frame_dma_bytes / 1024u);
+    } else if (g_hud_mode == 2) {
+        const rv_render_stats_t *st = rv_render_get_stats();
+        const rv_vram_stats_t   *vs = rv_vram_get_stats();
+        float px = 316.0f, py = 18.0f, pw = 296.0f, ph = 148.0f;
+        plat_draw_rect(px, py, pw, ph, rv_rgba(4, 10, 22, 195));
+
+        /* 1. FPS + Emotion Engine Load % */
+        uint32_t fps_col = (plat_get_fps() >= 55.0f) ? rv_rgba(110, 255, 150, 255)
+                         : ((plat_get_fps() >= 35.0f) ? rv_rgba(255, 220, 75, 255) : rv_rgba(255, 95, 95, 255));
+        plat_draw_text(px + 8.0f, py + 6.0f, 1.12f, fps_col,
+                       "FPS:%4.1f MIN:%4.1f EE:%3.0f%%",
+                       plat_get_fps(), g_prof.fps_min, g_prof.ee_busy_pct);
+
+        /* 2. Stacked 16.67 ms EE CPU Budget Bar (PHYS green | 3D cyan | GS yellow | AUD magenta | VSYNC idle) */
+        float bx = px + 8.0f, by = py + 22.0f, bw = pw - 16.0f, bh = 9.0f;
+        plat_draw_rect(bx, by, bw, bh, rv_rgba(32, 38, 52, 230));
+        float scale_ms = bw / 16.667f;
+        float w_ph  = RV_CLAMP(g_prof.phys_ms      * scale_ms, 0.0f, bw);
+        float w_3d  = RV_CLAMP(g_prof.render_ee_ms * scale_ms, 0.0f, bw - w_ph);
+        float w_gs  = RV_CLAMP(g_prof.gs_exec_ms   * scale_ms, 0.0f, bw - w_ph - w_3d);
+        float w_aud = RV_CLAMP(g_prof.audio_ms     * scale_ms, 0.0f, bw - w_ph - w_3d - w_gs);
+        if (w_ph  > 0.5f) plat_draw_rect(bx,                   by, w_ph,  bh, rv_rgba(65, 235, 115, 255));
+        if (w_3d  > 0.5f) plat_draw_rect(bx + w_ph,            by, w_3d,  bh, rv_rgba(70, 210, 255, 255));
+        if (w_gs  > 0.5f) plat_draw_rect(bx + w_ph + w_3d,     by, w_gs,  bh, rv_rgba(255, 210, 55, 255));
+        if (w_aud > 0.5f) plat_draw_rect(bx + w_ph + w_3d + w_gs, by, w_aud, bh, rv_rgba(235, 95, 235, 255));
+        /* Red 16.67ms VBlank budget right edge tick */
+        plat_draw_rect(bx + bw - 2.0f, by - 1.0f, 2.0f, bh + 2.0f, rv_rgba(255, 70, 70, 255));
+
+        plat_draw_text(px + 8.0f, py + 35.0f, 0.95f, rv_rgba(205, 225, 245, 255),
+                       "PH:%.1f 3D:%.1f GS:%.1f VS:%.1fMS",
+                       g_prof.phys_ms, g_prof.render_ee_ms, g_prof.gs_exec_ms, g_prof.vsync_wait_ms);
+
+        /* 3. Stacked 4096 KB GS VRAM Live Map (FB+ZB blue | LRU Pool amber | FREE green) */
+        uint32_t v_used = rv_vram_used_bytes() / 1024u;
+        uint32_t v_tex  = rv_vram_tex_bytes() / 1024u;
+        uint32_t v_fb   = (v_used > v_tex) ? (v_used - v_tex) : 2240u;
+        uint32_t v_free = (v_used < 4096u) ? (4096u - v_used) : 0u;
+
+        float vy = py + 51.0f;
+        plat_draw_rect(bx, vy, bw, 8.0f, rv_rgba(40, 125, 70, 210)); /* FREE green background */
+        float w_fb  = RV_CLAMP(((float)v_fb  / 4096.0f) * bw, 0.0f, bw);
+        float w_tex = RV_CLAMP(((float)v_tex / 4096.0f) * bw, 0.0f, bw - w_fb);
+        plat_draw_rect(bx,        vy, w_fb,  8.0f, rv_rgba(60, 125, 235, 255));
+        plat_draw_rect(bx + w_fb, vy, w_tex, 8.0f, rv_rgba(255, 175, 45, 255));
+
+        plat_draw_text(px + 8.0f, py + 63.0f, 0.95f, rv_rgba(255, 215, 115, 255),
+                       "GS:%uK FB:%uK LRU:%uK FR:%uK", v_used, v_fb, v_tex, v_free);
+
+        /* 4. Dynamic LRU Streaming Cache & GIF DMA Bandwidth */
+        plat_draw_text(px + 8.0f, py + 78.0f, 0.95f, rv_rgba(135, 240, 255, 255),
+                       "LRU H:%u M:%u EV:%u DMA:%uK/F",
+                       vs->frame_hits, vs->frame_misses, vs->frame_evictions, vs->frame_dma_bytes / 1024u);
+        plat_draw_text(px + 8.0f, py + 92.0f, 0.95f, rv_rgba(185, 220, 255, 255),
+                       "POOL:%u/%u REG:%u SKY:%u/6",
+                       vs->resident_256, vs->pool_slots_256, vs->registered_count, st->sky_faces_drawn);
+
+        /* 5. EE RAM Arena & GIF Packet Queue (Os_Queue / 2048 KB) */
+        plat_draw_text(px + 8.0f, py + 107.0f, 0.95f, rv_rgba(220, 200, 255, 255),
+                       "EE:%.1f/12M GIFQ:%u/%uK PK:%uK",
+                       (float)g_level_arena.used / (1024.0f * 1024.0f),
+                       g_prof.gif_q_used / 1024u,
+                       g_prof.gif_q_total / 1024u,
+                       g_prof.gif_q_peak / 1024u);
+
+        /* 6. Geometry & Culling Efficiency */
+        plat_draw_text(px + 8.0f, py + 122.0f, 0.95f, rv_rgba(200, 250, 185, 255),
+                       "TRI:%u M:%u/%u P:%d/%d",
+                       st->tris_submitted, st->meshes_visible, st->meshes_tested, props_vis, g_fin.count);
+        plat_draw_text(px + 8.0f, py + 136.0f, 0.92f, rv_rgba(175, 195, 215, 255),
+                       "CARS:%d/%d SKD:%d [SEL:HUD]", cars_vis, g_racer_count, skids_active);
     }
 
     plat_end_frame();

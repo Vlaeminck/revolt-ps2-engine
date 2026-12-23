@@ -6,13 +6,11 @@ Motor 3D nativo escrito desde cero en **C99** para **PlayStation 2** (`ps2dev` /
 - **100% Clean-Room / Open Source (MIT):** Todo el motor, los parsers (`.w`, `.prm`, `.ncp`, `.fin`, `.taz`, `parameters.txt`, `.inf`, `.bmp`/`.r2t`), el renderer 3D `gsKit` (`STQ` perspective-correct + clipper 5-planos + 24-bit Z-buffer + `PSMT8` CSM1 CLUT + skybox 6 caras) y la física RC están escritos desde cero.
 - **Sin assets ni código con copyright:** Este repositorio contiene únicamente código fuente del motor, tests y herramientas de empaquetado. Para generar el `.ISO`, `tools/pack_iso.py` toma los archivos de datos de una copia legítima de Re-Volt (PC) provista localmente por el usuario (vía `ASSETS_DIR`).
 
-## Estado Actual (`v0.5` — Esencia de Re-Volt: Antenas, Suspensión Visual, Derrapes, Personalidad, Power-Ups y 2 Autos IA)
-- **Catálogo completo empaquetado (`~38.5 MB` `.ISO`, `1,224` nodos):** las **18 pistas jugables** (13 de carrera + *Stunt Arena* + 4 *Battle Arenas*) y los **34 autos seleccionables**, con caché de texturas `build/r2t_cache/` y cuantización multi-core en `tools/pack_iso.py`.
-- **Autos visualmente completos (`RC Bandit` y los 34 autos):** brazos/ejes (`AXLE`), resortes helicoidales comprimibles (`SPRING`), pines (`PIN`), `SPINNER` animado (*Bertha Ballistics*, *Panga*, *Clockwork*) y **antena RC flexible con física de péndulo-resorte** (`Aerial.m` + `Aerialt.m`).
-- **Marcas dinámicas de derrape 3D (*Skidmarks*):** buffer circular de `256` segmentos en GS con intensidad progresiva según giro/frenado/derrape y color por superficie (asfalto, tierra, pasto, hielo).
-- **Personalidad real por auto (`Class 0` Eléctrico vs `Class 1` Glow + `Under*`/tracción/peso):** entrega instantánea en eléctricos vs curva de RPM *spool* en motores *Glow*, sobreviraje vivo en RWD (*Pest Control*) vs neutro 4WD (*Toyeca*), volteo manual **animado** (`Triángulo`) e impulsos 6-DOF escalados por **`1 / Mass`** e `I^-1`.
-- **Pickups `.fob` (`oid=30`), 6 Power-Ups y 2 Autos IA (`.fan`):** rayos flotantes giratorios con ruleta y disparo en **`L2`** (Batería Turbo, Cohete Firework, Globo de Agua, Mancha de Aceite, Onda de Choque y Estrella Escudo) + **2 rivales IA** simultáneos corriendo con el **mismo motor 6-DOF**, colisión elástica auto-contra-auto y toggle `OPPONENTS : < 2 AI | SOLO >`.
-- **Rendimiento & Presupuesto Hardware PS2:** 640×448 NTSC a **60.0 FPS**, culling jerárquico `BigCubes` en 2 niveles (-69% meshes), dentro de **4 MB GS VRAM** (`≤ 3.19 MB` con 3 autos simultáneos!) y **32 MB EE RAM** (`2.1–5.8 MB` por pista).
+## Estado Actual (`v0.6` — Streaming Dinámico GS VRAM LRU para 8 Autos + Monitor Hardware PS2)
+- **Streaming Dinámico de Texturas en GS VRAM (`rv_vram.c` + pool LRU 20×256 + 4×128):** arquitectura estilo AAA de PS2 (*NFSU2* / *Burnout 3*): todas las texturas de la pista, skybox y hasta **8–12+ autos distintos** residen en los **32 MB de EE RAM**, mientras la **GS VRAM (4 MB)** usa un **pool LRU fijo de `3,608 / 4,096 KB` (`488 KB` libres siempre!)**, logrando **`0 KB/frame` DMA y `0` desalojos** con hasta **10 autos simultáneos** y desalojo LRU automático si se supera la capacidad del pool.
+- **Carreras completas de hasta 8 Autos (`1 Jugador + 7 IA`):** selector **`OPPONENTS : < SOLO | 2 AI | 5 AI (6 CARS) | 7 AI FULL GRID (8 CARS) >`**, grilla escalonada `2×4`, `POS 1/8` en vivo, culling direccional de skybox, culling por distancia de props `.fin` y **Car Distance LOD** (`> 1,350 u`).
+- **Monitor de Hardware Real PS2 en el HUD (`Select` → `OFF / COMPACT / HW PROFILER`):** cronómetros hardware `GetTimerSystemTime()` (`147.456 MHz`) con barra apilada de presupuesto `16.67 ms` del Emotion Engine (`PHYS` / `3D` / `GS DMA` / `AUDIO` / `VSYNC`), mapa vivo de los 4 MB de GS VRAM (`FB+ZB` / `LRU POOL` / `FREE`), `LRU Hits/Misses/Evictions`, `DMA KB/frame`, uso en vivo y pico de `Os_Queue` (`2 MB`), EE RAM y eficiencia de culling.
+- **Catálogo completo (`~38.5 MB` `.ISO`, `1,224` nodos):** las **18 pistas jugables** y **34 autos seleccionables** completos con suspensión visual (`AXLE`/`SPRING`/`PIN`/`SPINNER`), antena RC flexible (`Aerial.m`), marcas 3D de derrape (`256` segs), personalidad Eléctrico vs *Glow*, volteo animado (`Triángulo`), impactos `1/Mass` y pickups `.fob` con 6 power-ups (`L2`).
 
 ## Cómo compilar y generar tu `.ISO` para OPL / Emuladores
 
@@ -49,8 +47,8 @@ Motor 3D nativo escrito desde cero en **C99** para **PlayStation 2** (`ps2dev` /
 | **Triángulo** | Volteo manual animado (Flip 6-DOF / recuperar) |
 | **R1** | Cambiar cámara (`CHASE` / `HOOD` / `HIGH`) |
 | **L1 (mantener)** | Vista hacia atrás (`REAR VIEW`) |
-| **Select** | Mostrar / ocultar Debug HUD (FPS, RAM, VRAM, Tris, POS) |
-| **Start** | Volver al menú (pista, auto, modo `ARCADE`/`SIM` y `2 AI`/`SOLO`) |
+| **Select** | Ciclar HUD Hardware (`OFF` → `COMPACT` → `HW PROFILER` EE/GS/VRAM/DMA) |
+| **Start** | Volver al menú (pista, auto, modo `ARCADE`/`SIM` y grilla hasta `8 CARS`) |
 
 ## Documentación Técnica
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Roadmap completo hasta `v1.0`.

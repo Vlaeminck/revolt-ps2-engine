@@ -132,7 +132,7 @@ phase2-iso: phase2
 
 host-test:
 	@mkdir -p $(BUILD_DIR)/host
-	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) tests/test_formats.c -lm -o $(BUILD_DIR)/host/test_formats
+	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) src/render/rv_vram.c tests/test_formats.c -lm -o $(BUILD_DIR)/host/test_formats
 	./$(BUILD_DIR)/host/test_formats --assets "$(ASSETS_DIR)"
 	$(HOST_CC) $(HOST_CFLAGS) $(FORMAT_SRCS) src/physics/rv_physics.c src/game/rv_ai.c src/game/rv_weapons.c tests/test_physics.c -lm -o $(BUILD_DIR)/host/test_physics
 	./$(BUILD_DIR)/host/test_physics --assets "$(ASSETS_DIR)"

@@ -49,6 +49,10 @@ uint64_t plat_get_time_us(void);
 float    plat_get_fps(void);
 float    plat_get_dt(void);
 
+/* Real PS2 hardware telemetry from ps2_platform.c (GIF DMA queue & GS/VSync timings) */
+void     plat_get_gif_queue_usage(uint32_t *out_used, uint32_t *out_total);
+void     plat_get_gs_timings_ms(float *out_exec_ms, float *out_vsync_ms);
+
 void     plat_pad_poll(rv_pad_state_t *out);
 
 /* Read entire file into arena (NULL-terminated +1 byte for safe text parsing).

@@ -533,12 +533,12 @@ int main(int argc, char **argv) {
         rv_tex_t car_tex;
         memset(&car_tex, 0, sizeof(car_tex));
         CHECK(cb && rv_parse_r2t(cb, sz, &arena, &car_tex), "parse ISO CAR.R2T");
-        /* Account for 3 cars in GS VRAM simultaneously (Player + 2 AI rivals = 3x 66KB!) */
-        vram_tex += 3u * ((uint32_t)car_tex.width * car_tex.height + 1024u);
-
-        uint32_t vram_total_used = PS2_VRAM_FB_ZB + vram_tex;
-        CHECK(arena.used < PS2_LEVEL_ARENA, "fits in 12MB PS2 level arena");
-        CHECK(vram_total_used < PS2_VRAM_TOTAL, "fits in 4MB GS VRAM (with 3 cars!)");
+        /* Fixed Dynamic GS VRAM LRU Pool (20x65KB 256x256 + 4x17KB 128x128 = 1368 KB -> 3608 KB total, 488 KB free!) */
+        uint32_t vram_pool_bytes = 20u * 66560u + 4u * 17408u;
+        uint32_t vram_total_used = PS2_VRAM_FB_ZB + vram_pool_bytes;
+        /* Verify 8 cars' textures + meshes fit easily inside 12 MB EE RAM arena (+7 extra cars * ~140 KB = ~980 KB) */
+        CHECK(arena.used + 7u * 140u * 1024u < PS2_LEVEL_ARENA, "fits in 12MB PS2 level arena even with 8 cars!");
+        CHECK(vram_total_used < PS2_VRAM_TOTAL, "fits in 4MB GS VRAM (fixed 3608 KB LRU pool for 8-12+ cars!)");
 
         rv_car_state_t car;
         memset(&car, 0, sizeof(car));
