@@ -63,6 +63,7 @@ typedef struct {
     float     safe_yaw;
     float     air_timer;
     rv_handling_mode_t handling_mode;
+    bool      is_ai_lod;         /* true for AI cars: 120 Hz (2x substeps) + lean hull (~4x faster!) */
 
     /* Animated manual flip (Triangle), power-up timers & visual sub-parts */
     float     flip_anim_timer;   /* >0 while executing physics-driven roll-righting hop */

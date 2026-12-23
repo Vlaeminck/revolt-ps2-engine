@@ -280,47 +280,160 @@ static void emit_projected_tri(const rv_clip_vtx_t *v0,
     emit_projected_tri_bias(v0, v1, v2, tpage, double_sided, 0);
 }
 
+#ifdef _EE
+/* PS2 Emotion Engine VU0 Macro-Mode (COP2) 4x4 Matrix x Vertex Batch Transform:
+ * Loads transposed columns into $vf1..$vf4 ONCE per mesh, then transforms each vertex in 4 cycles! */
+static void vu0_transform_verts(const rv_mat4_t *mv, const rv_vert_t *src, rv_vec3_t *dst, int count) {
+    float cols[4][4] RV_ALIGN(16);
+    for (int c = 0; c < 4; ++c) {
+        cols[c][0] = mv->m[0][c];
+        cols[c][1] = mv->m[1][c];
+        cols[c][2] = mv->m[2][c];
+        cols[c][3] = mv->m[3][c];
+    }
+    __asm__ volatile (
+        "lqc2 $vf1,  0(%0)\n"
+        "lqc2 $vf2, 16(%0)\n"
+        "lqc2 $vf3, 32(%0)\n"
+        "lqc2 $vf4, 48(%0)\n"
+        : : "r"(cols)
+    );
+    float vin[4]  RV_ALIGN(16);
+    float vout[4] RV_ALIGN(16);
+    vin[3] = 1.0f;
+    for (int i = 0; i < count; ++i) {
+        vin[0] = src[i].pos.x;
+        vin[1] = src[i].pos.y;
+        vin[2] = src[i].pos.z;
+        __asm__ volatile (
+            "lqc2        $vf5, 0(%1)\n"
+            "vmulax.xyz  $ACC, $vf1, $vf5\n"
+            "vmadday.xyz $ACC, $vf2, $vf5\n"
+            "vmaddaz.xyz $ACC, $vf3, $vf5\n"
+            "vmaddw.xyz  $vf6, $vf4, $vf0\n"
+            "sqc2        $vf6, 0(%0)\n"
+            : : "r"(vout), "r"(vin) : "memory"
+        );
+        dst[i].x = vout[0];
+        dst[i].y = vout[1];
+        dst[i].z = vout[2];
+    }
+}
+#endif
+
+static uint8_t compute_outcode(rv_vec3_t vp, float gx, float gy) {
+    if (vp.z < g_z_near) return 1u; /* Behind near plane: never set L/R/T/B bits */
+    uint8_t oc = 0;
+    if (vp.z > g_z_far)  oc |= 2u;
+    float zx = vp.z * gx;
+    float zy = vp.z * gy;
+    if (vp.x < -zx) oc |= 4u;
+    if (vp.x >  zx) oc |= 8u;
+    if (vp.y < -zy) oc |= 16u;
+    if (vp.y >  zy) oc |= 32u;
+    return oc;
+}
+
 static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int forced_tpage) {
     if (!mesh || mesh->poly_count <= 0 || mesh->vert_count <= 0) return;
 
-    /* Transform mesh vertices into view space (stack buffer for typical small meshes) */
+    const float gx = g_tan_hx * 1.25f;
+    const float gy = g_tan_hy * 1.25f;
+
+    /* Transform mesh vertices & precompute 6-bit frustum outcodes ONCE per mesh! */
     rv_vec3_t vbuf[512];
+    uint8_t   ocbuf[512];
     bool use_cache = (mesh->vert_count <= 512);
     if (use_cache) {
+#ifdef _EE
+        vu0_transform_verts(mv, mesh->verts, vbuf, mesh->vert_count);
+#else
         for (int i = 0; i < mesh->vert_count; ++i) {
             vbuf[i] = rv_mat4_mul_point(mv, mesh->verts[i].pos);
+        }
+#endif
+        for (int i = 0; i < mesh->vert_count; ++i) {
+            ocbuf[i] = compute_outcode(vbuf[i], gx, gy);
         }
     }
 
     rv_clip_vtx_t poly_in[4];
     rv_clip_vtx_t poly_out[12];
-    const float gx = g_tan_hx * 1.25f;
-    const float gy = g_tan_hy * 1.25f;
 
     for (int p = 0; p < mesh->poly_count; ++p) {
         const rv_poly_t *poly = &mesh->polys[p];
         int vc = (poly->type & RV_POLY_QUAD) ? 4 : 3;
         bool dbl = (poly->type & RV_POLY_DOUBLE_SIDED) != 0;
+
+        rv_vec3_t vp0, vp1, vp2, vp3;
+        uint8_t oc_and, oc_or;
+
+        if (use_cache) {
+            uint16_t i0 = poly->vi[0], i1 = poly->vi[1], i2 = poly->vi[2];
+            if (i0 >= (uint16_t)mesh->vert_count || i1 >= (uint16_t)mesh->vert_count || i2 >= (uint16_t)mesh->vert_count) continue;
+            uint8_t o0 = ocbuf[i0], o1 = ocbuf[i1], o2 = ocbuf[i2];
+            if (vc == 4) {
+                uint16_t i3 = poly->vi[3];
+                if (i3 >= (uint16_t)mesh->vert_count) continue;
+                uint8_t o3 = ocbuf[i3];
+                oc_and = (uint8_t)(o0 & o1 & o2 & o3);
+                if (oc_and != 0) continue; /* Trivial frustum reject! */
+                oc_or = (uint8_t)(o0 | o1 | o2 | o3);
+                vp3 = vbuf[i3];
+            } else {
+                oc_and = (uint8_t)(o0 & o1 & o2);
+                if (oc_and != 0) continue; /* Trivial frustum reject! */
+                oc_or = (uint8_t)(o0 | o1 | o2);
+                vp3 = vbuf[i0];
+            }
+            vp0 = vbuf[i0]; vp1 = vbuf[i1]; vp2 = vbuf[i2];
+        } else {
+            uint16_t i0 = poly->vi[0], i1 = poly->vi[1], i2 = poly->vi[2];
+            if (i0 >= (uint16_t)mesh->vert_count || i1 >= (uint16_t)mesh->vert_count || i2 >= (uint16_t)mesh->vert_count) continue;
+            vp0 = rv_mat4_mul_point(mv, mesh->verts[i0].pos);
+            vp1 = rv_mat4_mul_point(mv, mesh->verts[i1].pos);
+            vp2 = rv_mat4_mul_point(mv, mesh->verts[i2].pos);
+            uint8_t o0 = compute_outcode(vp0, gx, gy);
+            uint8_t o1 = compute_outcode(vp1, gx, gy);
+            uint8_t o2 = compute_outcode(vp2, gx, gy);
+            if (vc == 4) {
+                uint16_t i3 = poly->vi[3];
+                if (i3 >= (uint16_t)mesh->vert_count) continue;
+                vp3 = rv_mat4_mul_point(mv, mesh->verts[i3].pos);
+                uint8_t o3 = compute_outcode(vp3, gx, gy);
+                oc_and = (uint8_t)(o0 & o1 & o2 & o3);
+                if (oc_and != 0) continue;
+                oc_or = (uint8_t)(o0 | o1 | o2 | o3);
+            } else {
+                oc_and = (uint8_t)(o0 & o1 & o2);
+                if (oc_and != 0) continue;
+                oc_or = (uint8_t)(o0 | o1 | o2);
+                vp3 = vp0;
+            }
+        }
+
+        /* View-space Back-Face Culling BEFORE expensive 5-plane clipping & 1/z projection!
+         * In Re-Volt (+X right, +Y down, +Z forward), front-facing tris satisfy dot(v0, (v1-v0)x(v2-v0)) > 0. */
+        if (!dbl) {
+            float e1x = vp1.x - vp0.x, e1y = vp1.y - vp0.y, e1z = vp1.z - vp0.z;
+            float e2x = vp2.x - vp0.x, e2y = vp2.y - vp0.y, e2z = vp2.z - vp0.z;
+            float nx  = e1y * e2z - e1z * e2y;
+            float ny  = e1z * e2x - e1x * e2z;
+            float nz  = e1x * e2y - e1y * e2x;
+            if (vp0.x * nx + vp0.y * ny + vp0.z * nz <= 0.0f) {
+                continue;
+            }
+        }
+
         int tpage = (forced_tpage == RV_TPAGE_UNTEXTURED) ? RV_TPAGE_UNTEXTURED
                   : ((forced_tpage >= 0) ? forced_tpage : (int)poly->tpage);
 
-        int behind = 0;
-        int beyond = 0;
-        bool needs_clip = false;
+        rv_vec3_t vps[4] = { vp0, vp1, vp2, vp3 };
         for (int k = 0; k < vc; ++k) {
-            uint16_t vi = poly->vi[k];
-            if (vi >= (uint16_t)mesh->vert_count) { behind = vc; break; }
-            rv_vec3_t vp = use_cache ? vbuf[vi] : rv_mat4_mul_point(mv, mesh->verts[vi].pos);
-            if (vp.z < g_z_near) { behind++; needs_clip = true; }
-            if (vp.z > g_z_far)  beyond++;
-            if (fabsf(vp.x) > vp.z * gx || fabsf(vp.y) > vp.z * gy) {
-                needs_clip = true;
-            }
-
             uint32_t col = poly->color[k];
-            poly_in[k].x = vp.x;
-            poly_in[k].y = vp.y;
-            poly_in[k].z = vp.z;
+            poly_in[k].x = vps[k].x;
+            poly_in[k].y = vps[k].y;
+            poly_in[k].z = vps[k].z;
             poly_in[k].u = poly->u[k];
             poly_in[k].v = poly->v[k];
             poly_in[k].r = (float)(col & 0xFFu);
@@ -329,18 +442,17 @@ static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int
             poly_in[k].a = (float)((col >> 24) & 0xFFu);
         }
 
-        if (behind == vc || beyond == vc) continue;
-
-        if (!needs_clip) {
-            emit_projected_tri(&poly_in[0], &poly_in[1], &poly_in[2], tpage, dbl);
+        if ((oc_or & (uint8_t)~2u) == 0) {
+            /* Trivial accept: strictly inside near + L/R/T/B guardband -> skip 5-plane clipper! */
+            emit_projected_tri(&poly_in[0], &poly_in[1], &poly_in[2], tpage, true);
             if (vc == 4) {
-                emit_projected_tri(&poly_in[0], &poly_in[2], &poly_in[3], tpage, dbl);
+                emit_projected_tri(&poly_in[0], &poly_in[2], &poly_in[3], tpage, true);
             }
         } else {
             g_stats.tris_clipped++;
             int out_n = clip_poly_frustum(poly_in, vc, poly_out);
             for (int k = 1; k + 1 < out_n; ++k) {
-                emit_projected_tri(&poly_out[0], &poly_out[k], &poly_out[k + 1], tpage, dbl);
+                emit_projected_tri(&poly_out[0], &poly_out[k], &poly_out[k + 1], tpage, true);
             }
         }
     }

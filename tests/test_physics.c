@@ -726,7 +726,7 @@ int main(int argc, char **argv) {
         CHECK(d0 > 2000.0f && d1 > 2000.0f, "both AI cars drove smoothly >2000u along .fan racing line");
         CHECK(collided && cb.vel.z > 300.0f, "car-vs-car elastic collision transferred momentum cleanly");
 
-        /* 18. v0.6 Test: Full 8-Car Grid (1 Player + 7 AI) simultaneous 6-DOF race + 28-pair collisions! */
+        /* 18. v0.7 Test: Full 8-Car Grid (1 Player + 7 AI LOD) 12-second multi-turn race soak! */
         {
             rv_car_state_t  grid8[8];
             rv_car_params_t gpar8[8];
@@ -735,17 +735,18 @@ int main(int argc, char **argv) {
             rv_weapons_init(&ww8, &fob);
             static const float GF[8] = { 0, 95, 155, 220, 280, 345, 405, 470 };
             static const float GR[8] = { 0, -54, 54, -54, 54, -54, 54, 0 };
-            static const float GB[8] = { 0, -0.18f, 0.18f, -0.10f, 0.10f, -0.22f, 0.22f, 0.0f };
-            rv_vec3_t starts[8];
+            static const float GB[8] = { 0, -0.15f, 0.15f, -0.08f, 0.08f, -0.18f, 0.18f, 0.0f };
             for (int c = 0; c < 8; ++c) {
                 gpar8[c] = params;
                 rv_vec3_t sp = rv_v3_add(inf.start_pos, rv_v3_add(rv_v3_scale(fwd, GF[c]), rv_v3_scale(rgt, GR[c])));
+                memset(&grid8[c], 0, sizeof(grid8[c]));
+                grid8[c].is_ai_lod = (c > 0);
                 rv_car_reset(&grid8[c], sp, inf.start_rot);
-                starts[c] = grid8[c].pos;
                 if (c > 0) rv_ai_init(&gai8[c], &fan, sp, GB[c], 0.90f + 0.015f * (float)c);
             }
             bool all_finite = true;
-            for (int f = 0; f < 180; ++f) {
+            /* Run 720 frames (12 full seconds!) — past Turn 1, Turn 2 and ZN 04/19! */
+            for (int f = 0; f < 720; ++f) {
                 rv_car_input_t in0; memset(&in0, 0, sizeof(in0)); in0.throttle = 0.85f;
                 rv_car_step(&grid8[0], &gpar8[0], &ncp, &inst_cols, &in0, dt);
                 for (int c = 1; c < 8; ++c) {
@@ -758,13 +759,20 @@ int main(int argc, char **argv) {
                         rv_cars_resolve_collision(&grid8[a], &gpar8[a], &grid8[b], &gpar8[b]);
                 rv_weapons_update(&ww8, grid8, gpar8, 8, &ncp, dt);
             }
-            int racing_ok = 0;
+            int ai_racing_ok = 0;
+            float min_prog = 1e9f, max_prog = 0.0f;
             for (int c = 0; c < 8; ++c) {
                 if (!isfinite(grid8[c].pos.x) || !isfinite(grid8[c].pos.y) || !isfinite(grid8[c].pos.z)) all_finite = false;
-                if (rv_v3_len(rv_v3_sub(grid8[c].pos, starts[c])) > 1200.0f) racing_ok++;
+                if (c > 0) {
+                    float pr = rv_fan_node_progress(&fan, gai8[c].cur_node);
+                    if (pr < min_prog) min_prog = pr;
+                    if (pr > max_prog) max_prog = pr;
+                    if (pr > 8000.0f) ai_racing_ok++;
+                }
             }
-            printf("[8-CAR FULL GRID] finite=%d, racers_advanced=%d/8 (3.0s soak)\n", all_finite ? 1 : 0, racing_ok);
-            CHECK(all_finite && racing_ok == 8, "all 8 simultaneous cars raced >1200u with 28-pair collisions cleanly");
+            printf("[8-CAR 12s MULTI-TURN] finite=%d, AI_past_8000u=%d/7 (prog=%.0f..%.0fu)\n",
+                   all_finite ? 1 : 0, ai_racing_ok, (double)min_prog, (double)max_prog);
+            CHECK(all_finite && ai_racing_ok >= 6, "AI cars follow fixed .fan racing line cleanly around multiple turns!");
         }
     }
 

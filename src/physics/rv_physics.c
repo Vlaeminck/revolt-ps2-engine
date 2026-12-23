@@ -106,6 +106,7 @@ static void sync_euler_readouts(rv_car_state_t *car) {
 
 void rv_car_reset(rv_car_state_t *car, rv_vec3_t start_pos, float start_rot_turns) {
     rv_handling_mode_t prev_mode = car->handling_mode;
+    bool               prev_ai   = car->is_ai_lod;
     memset(car, 0, sizeof(*car));
     float yaw = start_rot_turns * RV_TWO_PI;
     float sy  = sinf(yaw);
@@ -119,6 +120,7 @@ void rv_car_reset(rv_car_state_t *car, rv_vec3_t start_pos, float start_rot_turn
     car->safe_pos      = car->pos;
     car->safe_yaw      = yaw;
     car->handling_mode = prev_mode;
+    car->is_ai_lod     = prev_ai;
     sync_euler_readouts(car);
 }
 
@@ -167,14 +169,43 @@ static rv_vec3_t inst_normal_to_world(const rv_instance_t *it, rv_vec3_t ln) {
     );
 }
 
+/* Per-car broad-phase cache of nearby solid .fin instance indices (rebuilt once per frame!) */
+#define RV_MAX_NEARBY_INST 16
+typedef struct {
+    int32_t indices[RV_MAX_NEARBY_INST];
+    int     count;
+} rv_nearby_insts_t;
+
+static void build_nearby_insts(const rv_inst_colliders_t *inst_cols,
+                               rv_vec3_t car_pos,
+                               rv_nearby_insts_t *out) {
+    out->count = 0;
+    if (!inst_cols || !inst_cols->fin || !inst_cols->ncps) return;
+    const rv_fin_t *fin = inst_cols->fin;
+    for (int32_t i = 0; i < fin->count; ++i) {
+        const rv_instance_t *it = &fin->items[i];
+        if (it->ncp_idx < 0 || it->ncp_idx >= inst_cols->ncp_count) continue;
+        const rv_ncp_t *incp = &inst_cols->ncps[it->ncp_idx];
+        if (incp->poly_count == 0) continue;
+        float rad = incp->bound_radius + 220.0f;
+        float ddx = car_pos.x - it->pos.x;
+        float ddy = car_pos.y - it->pos.y;
+        float ddz = car_pos.z - it->pos.z;
+        if (ddx * ddx + ddy * ddy + ddz * ddz <= rad * rad) {
+            if (out->count < RV_MAX_NEARBY_INST) {
+                out->indices[out->count++] = i;
+            }
+        }
+    }
+}
+
 /*
  * General 3D directed raycast along `dir` (typically car->down, the car's local suspension axis!).
- * Enables true wall-riding inside curved drainage pipes (67.7 - 78 deg walls in nhood1.ncp!)
- * as well as steep ramps, dirt embankments, and .fin instance colliders.
- * Picks the closest hit `best_t` in [min_t .. max_dist] facing opposite `dir` (dot(n, dir) < -0.22).
+ * Uses pre-filtered `nearby` .fin instances for O(1) skip when no solid props are near the car!
  */
 static bool raycast_ncp_dir(const rv_ncp_t *ncp,
                             const rv_inst_colliders_t *inst_cols,
+                            const rv_nearby_insts_t *nearby,
                             rv_vec3_t origin,
                             rv_vec3_t dir,
                             float min_t,
@@ -242,17 +273,15 @@ static bool raycast_ncp_dir(const rv_ncp_t *ncp,
         }
     }
 
-    /* 2. .fin Track Instance .ncp colliders (ramps, parked cars, skateparks, decks) */
-    if (inst_cols && inst_cols->fin && inst_cols->ncps) {
+    /* 2. .fin Track Instance .ncp colliders (broad-phase filtered: 0 loop when no nearby props!) */
+    if (inst_cols && inst_cols->fin && inst_cols->ncps && nearby && nearby->count > 0) {
         const rv_fin_t *fin = inst_cols->fin;
         rv_vec3_t mid = rv_v3_mad(origin, dir, max_dist * 0.5f);
         float half_ray = max_dist * 0.5f + 24.0f;
 
-        for (int32_t i = 0; i < fin->count; ++i) {
-            const rv_instance_t *it = &fin->items[i];
-            if (it->ncp_idx < 0 || it->ncp_idx >= inst_cols->ncp_count) continue;
+        for (int ni = 0; ni < nearby->count; ++ni) {
+            const rv_instance_t *it = &fin->items[nearby->indices[ni]];
             const rv_ncp_t *incp = &inst_cols->ncps[it->ncp_idx];
-            if (incp->poly_count == 0) continue;
 
             float rad = incp->bound_radius + half_ray;
             float ddx = mid.x - it->pos.x;
@@ -442,20 +471,19 @@ static void resolve_hull_probe_world(rv_car_state_t *car,
 
 static void resolve_hull_probe_instances(rv_car_state_t *car,
                                          const rv_inst_colliders_t *inst_cols,
+                                         const rv_nearby_insts_t *nearby,
                                          float inv_mass,
                                          rv_vec3_t inv_I,
                                          float hardness,
                                          rv_vec3_t r_world,
                                          float radius,
                                          bool is_roof) {
-    if (!inst_cols || !inst_cols->fin || !inst_cols->ncps) return;
+    if (!inst_cols || !inst_cols->fin || !inst_cols->ncps || !nearby || nearby->count == 0) return;
     const rv_fin_t *fin = inst_cols->fin;
 
-    for (int32_t i = 0; i < fin->count; ++i) {
-        const rv_instance_t *it = &fin->items[i];
-        if (it->ncp_idx < 0 || it->ncp_idx >= inst_cols->ncp_count) continue;
+    for (int ni = 0; ni < nearby->count; ++ni) {
+        const rv_instance_t *it = &fin->items[nearby->indices[ni]];
         const rv_ncp_t *incp = &inst_cols->ncps[it->ncp_idx];
-        if (incp->poly_count == 0) continue;
 
         rv_vec3_t pt = rv_v3_add(car->pos, r_world);
         float rad = incp->bound_radius + radius + 24.0f;
@@ -499,6 +527,7 @@ static void resolve_8pt_chassis_hull(rv_car_state_t *car,
                                      const rv_car_params_t *params,
                                      const rv_ncp_t *ncp,
                                      const rv_inst_colliders_t *inst_cols,
+                                     const rv_nearby_insts_t *nearby,
                                      float inv_mass,
                                      rv_vec3_t inv_I) {
     float half_w = 15.0f;
@@ -528,8 +557,12 @@ static void resolve_8pt_chassis_hull(rv_car_state_t *car,
     float oz[8] = {  half_l,  half_l, -half_l, -half_l,  half_l * 0.55f,  half_l * 0.55f, -half_l * 0.55f, -half_l * 0.55f };
     float rr[8] = {  rad_low, rad_low, rad_low, rad_low, rad_roof,        rad_roof,        rad_roof,        rad_roof       };
 
-    for (int iter = 0; iter < 2; ++iter) {
-        for (int s = 0; s < 8; ++s) {
+    /* Player: full 2 iters x 8 probes; AI upright: 1 iter x 4 bumper probes (adds roof only if tilted!) */
+    int max_iters = car->is_ai_lod ? 1 : 2;
+    int probe_cnt = (car->is_ai_lod && car->down.y > 0.65f) ? 4 : 8;
+
+    for (int iter = 0; iter < max_iters; ++iter) {
+        for (int s = 0; s < probe_cnt; ++s) {
             bool is_roof = (s >= 4);
             rv_vec3_t r_world = rv_v3(
                 car->right.x * ox[s] + car->down.x * oy[s] + car->fwd.x * oz[s],
@@ -537,7 +570,9 @@ static void resolve_8pt_chassis_hull(rv_car_state_t *car,
                 car->right.z * ox[s] + car->down.z * oy[s] + car->fwd.z * oz[s]
             );
             resolve_hull_probe_world(car, ncp, inv_mass, inv_I, params->hardness, r_world, rr[s], is_roof);
-            resolve_hull_probe_instances(car, inst_cols, inv_mass, inv_I, params->hardness, r_world, rr[s], is_roof);
+            if (nearby && nearby->count > 0) {
+                resolve_hull_probe_instances(car, inst_cols, nearby, inv_mass, inv_I, params->hardness, r_world, rr[s], is_roof);
+            }
         }
     }
 }
@@ -546,6 +581,7 @@ static void car_substep_6dof(rv_car_state_t *car,
                              const rv_car_params_t *params,
                              const rv_ncp_t *ncp,
                              const rv_inst_colliders_t *inst_cols,
+                             const rv_nearby_insts_t *nearby,
                              const rv_car_input_t *in,
                              float dt) {
     /* Handling profile multipliers: ARCADE (snappy, planted, forgiving) vs SIMULATION (raw, weighty, lively) */
@@ -704,7 +740,7 @@ static void car_substep_6dof(rv_car_state_t *car,
         float hit_t = 0.0f;
         rv_vec3_t hn;
         uint32_t hmat = RV_MAT_DEFAULT;
-        if (raycast_ncp_dir(ncp, inst_cols, ray_origin, car->down, -4.0f, max_ray, &hit_t, &hn, &hmat)) {
+        if (raycast_ncp_dir(ncp, inst_cols, nearby, ray_origin, car->down, -4.0f, max_ray, &hit_t, &hn, &hmat)) {
             float dist_from_mount = hit_t - ray_up;
             float comp = rest_len - dist_from_mount;
             if (comp > 0.0f) {
@@ -1003,8 +1039,8 @@ static void car_substep_6dof(rv_car_state_t *car,
     car->fwd   = rv_v3_mad(car->fwd,   rv_v3_cross(car->ang_vel, car->fwd),   dt);
     orthonormalize_basis(&car->right, &car->down, &car->fwd);
 
-    /* Resolve 8-point rigid-body chassis hull collisions (bumpers + roof + curved pipe walls!) */
-    resolve_8pt_chassis_hull(car, params, ncp, inst_cols, inv_mass, inv_I);
+    /* Resolve rigid-body chassis hull collisions (bumpers + roof + curved pipe walls!) */
+    resolve_8pt_chassis_hull(car, params, ncp, inst_cols, nearby, inv_mass, inv_I);
 
     /* Manual flip only! Only auto-recover if the car actually fell far below the track world */
     if (car->pos.y > car->safe_pos.y + 1800.0f) {
@@ -1077,11 +1113,15 @@ void rv_car_step(rv_car_state_t *car,
         if (car->shield_timer < 0.0f) car->shield_timer = 0.0f;
     }
 
+    rv_nearby_insts_t nearby;
+    build_nearby_insts(inst_cols, car->pos, &nearby);
+
     rv_vec3_t vel_before = car->vel;
     car->collision_impulse = 0.0f;
-    float sub_dt = dt * (1.0f / (float)RV_PHYS_SUBSTEPS);
-    for (int s = 0; s < RV_PHYS_SUBSTEPS; ++s) {
-        car_substep_6dof(car, params, ncp, inst_cols, in, sub_dt);
+    int substeps = car->is_ai_lod ? 2 : RV_PHYS_SUBSTEPS;
+    float sub_dt = dt * (1.0f / (float)substeps);
+    for (int s = 0; s < substeps; ++s) {
+        car_substep_6dof(car, params, ncp, inst_cols, &nearby, in, sub_dt);
     }
 
     /* Update spinner animation (Sarge radar, Clockwork wind-up key) */

@@ -21,7 +21,7 @@
 #define RV_MAX_CARS         48
 #define RV_MAX_INST_MODELS  64
 #define RV_SUBMODEL_SLOTS   12 /* MODEL 5..16 -> index [model_num - 5] */
-#define RV_MAX_SKIDS        256
+#define RV_MAX_SKIDS        128
 #define RV_LEVEL_ARENA_SIZE (12u * 1024u * 1024u) /* 12 MB arena (leaves ~18 MB free in 32 MB EE RAM) */
 #define RV_PERM_ARENA_SIZE  (256u * 1024u)
 
@@ -53,6 +53,7 @@ typedef struct {
 
 typedef struct {
     rv_vec3_t p[4];
+    rv_vec3_t center;
     uint32_t  rgba;
     bool      active;
 } rv_skid_seg_t;
@@ -481,6 +482,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
                                  rv_v3_add(rv_v3_scale(fwd, GRID_FWD[c]),
                                            rv_v3_scale(right, GRID_RIGHT[c])));
         g_racer_phys[c].handling_mode = g_handling_mode;
+        g_racer_phys[c].is_ai_lod     = (c > 0);
         rv_car_reset(&g_racer_phys[c], sp, g_inf.start_rot);
         if (c > 0) {
             rv_ai_init(&g_racer_ai[c], &g_fan, sp, AI_BIAS[c], AI_SKILL[c]);
@@ -506,7 +508,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
     g_left_start      = false;
     g_cur_zone        = 0;
     g_max_zone_seen   = 0;
-    g_player_fan_node = (g_fan.count > 0) ? rv_fan_find_nearest(&g_fan, g_racer_phys[0].pos, g_fan.start_node) : 0;
+    g_player_fan_node = (g_fan.count > 0) ? rv_fan_find_nearest(&g_fan, g_racer_phys[0].pos, -1) : 0;
 
     snprintf(g_status_msg, sizeof(g_status_msg), "OK: %d TPAGES, %d AI, %d PKP",
              g_tpages_loaded, g_racer_count - 1, g_weapons.pickup_count);
@@ -595,6 +597,7 @@ static void record_car_skidmarks(int racer_idx) {
         sk->p[1]   = rv_v3_mad(prev, side,  half_w);
         sk->p[2]   = rv_v3_mad(cur,  side,  half_w);
         sk->p[3]   = rv_v3_mad(cur,  side, -half_w);
+        sk->center = rv_v3_scale(rv_v3_add(prev, cur), 0.5f);
         sk->rgba   = skid_color_for_material(car->wheel_mat[w], car->wheel_slip[w]);
         sk->active = true;
 
@@ -613,44 +616,50 @@ static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
         return false;
     }
 
-    /* Car Distance LOD (NFSU2-style): distant AI cars (>1350u) draw body + 4 wheels only! */
-    bool high_detail = (idx == 0) || (cam_dist <= 1350.0f);
+    /* 3-Tier Car Distance LOD (keeps 60 FPS even with 8 cars!):
+     *   < 900u  : full assembly (body + 4 wheels + axles + springs + pins + whip aerial)
+     *   900..1900u : body + 4 wheels only
+     *   > 1900u : body only! */
+    bool high_detail = (idx == 0) || (cam_dist <= 900.0f);
+    bool show_wheels = (idx == 0) || (cam_dist <= 1900.0f);
 
     if (!hide_body) {
         rv_mat4_t body_mtx;
         rv_car_build_body_matrix(car, &body_mtx);
         rv_render_mesh_transformed(&vis->body.mesh, &body_mtx, vis->vram_slot);
 
-        for (int w = 0; w < 4; ++w) {
-            if (vis->has_wheels[w]) {
-                rv_mat4_t wm;
-                rv_car_build_wheel_matrix(car, par, w, &wm);
-                rv_render_mesh_transformed(&vis->wheels[w].mesh, &wm, vis->vram_slot);
-            }
-            if (!high_detail) continue;
+        if (show_wheels) {
+            for (int w = 0; w < 4; ++w) {
+                if (vis->has_wheels[w]) {
+                    rv_mat4_t wm;
+                    rv_car_build_wheel_matrix(car, par, w, &wm);
+                    rv_render_mesh_transformed(&vis->wheels[w].mesh, &wm, vis->vram_slot);
+                }
+                if (!high_detail) continue;
 
-            /* Suspension Arms / Axles (e.g. RC Bandit axle.prm) */
-            int am = par->axle_model[w];
-            if (am >= 5 && am <= 16 && vis->has_sub[am - 5]) {
-                rv_mat4_t axm;
-                if (rv_car_build_axle_matrix(car, par, w, &axm)) {
-                    rv_render_mesh_transformed(&vis->sub_models[am - 5].mesh, &axm, vis->vram_slot);
+                /* Suspension Arms / Axles (e.g. RC Bandit axle.prm) */
+                int am = par->axle_model[w];
+                if (am >= 5 && am <= 16 && vis->has_sub[am - 5]) {
+                    rv_mat4_t axm;
+                    if (rv_car_build_axle_matrix(car, par, w, &axm)) {
+                        rv_render_mesh_transformed(&vis->sub_models[am - 5].mesh, &axm, vis->vram_slot);
+                    }
                 }
-            }
-            /* Compressing Coil Springs (e.g. RC Bandit spring.prm) */
-            int sm = par->spring_model[w];
-            if (sm >= 5 && sm <= 16 && vis->has_sub[sm - 5]) {
-                rv_mat4_t spm;
-                if (rv_car_build_spring_matrix(car, par, w, &spm)) {
-                    rv_render_mesh_transformed(&vis->sub_models[sm - 5].mesh, &spm, vis->vram_slot);
+                /* Compressing Coil Springs (e.g. RC Bandit spring.prm) */
+                int sm = par->spring_model[w];
+                if (sm >= 5 && sm <= 16 && vis->has_sub[sm - 5]) {
+                    rv_mat4_t spm;
+                    if (rv_car_build_spring_matrix(car, par, w, &spm)) {
+                        rv_render_mesh_transformed(&vis->sub_models[sm - 5].mesh, &spm, vis->vram_slot);
+                    }
                 }
-            }
-            /* Shock Pins (e.g. RC Bandit pin.prm) */
-            int pm = par->pin_model[w];
-            if (pm >= 5 && pm <= 16 && vis->has_sub[pm - 5]) {
-                rv_mat4_t pnm;
-                if (rv_car_build_pin_matrix(car, par, w, &pnm)) {
-                    rv_render_mesh_transformed(&vis->sub_models[pm - 5].mesh, &pnm, vis->vram_slot);
+                /* Shock Pins (e.g. RC Bandit pin.prm) */
+                int pm = par->pin_model[w];
+                if (pm >= 5 && pm <= 16 && vis->has_sub[pm - 5]) {
+                    rv_mat4_t pnm;
+                    if (rv_car_build_pin_matrix(car, par, w, &pnm)) {
+                        rv_render_mesh_transformed(&vis->sub_models[pm - 5].mesh, &pnm, vis->vram_slot);
+                    }
                 }
             }
         }
@@ -791,14 +800,12 @@ static void render_pickups_and_weapons(void) {
 
 static int compute_player_position(void) {
     if (g_racer_count <= 1 || g_fan.count <= 0) return 1;
-    /* Offset origin 4 nodes behind start_node so cars on the start grid never wrap to end-of-lap! */
-    int ref = ((int)g_fan.start_node - 4 + g_fan.count) % g_fan.count;
-    int p_rel = ((int)g_player_fan_node - ref + g_fan.count) % g_fan.count;
-    int p_score = g_lap_num * g_fan.count + p_rel;
+    /* Exact millimeter progress using .fan start_dist (works with non-sequential node IDs!) */
+    float td = (g_fan.total_dist > 100.0f) ? g_fan.total_dist : 150000.0f;
+    float p_score = (float)g_lap_num * td + rv_fan_node_progress(&g_fan, g_player_fan_node);
     int pos = 1;
     for (int c = 1; c < g_racer_count; ++c) {
-        int a_rel = ((int)g_racer_ai[c].cur_node - ref + g_fan.count) % g_fan.count;
-        int a_score = g_racer_ai[c].lap_num * g_fan.count + a_rel;
+        float a_score = (float)g_racer_ai[c].lap_num * td + rv_fan_node_progress(&g_fan, g_racer_ai[c].cur_node);
         if (a_score > p_score) pos++;
     }
     return pos;
@@ -850,9 +857,9 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     /* Header banner */
     plat_draw_rect(32.0f, 16.0f, 576.0f, 54.0f, rv_rgba(22, 38, 76, 230));
     plat_draw_rect(32.0f, 66.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
-    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.6");
+    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.7");
     plat_draw_text(48.0f, 48.0f, 0.98f, rv_rgba(165, 220, 255, 255),
-                   "DYNAMIC GS VRAM LRU STREAMING (8 CARS) + HW PROFILER");
+                   "VU0 COP2 + OUTCODE CULL + SMART AI + VRAM LRU + PROFILER");
 
     /* Selection box (5 rows: Track, Car + Stats, Mode, Opponents, Start) */
     plat_draw_rect(40.0f, 76.0f, 560.0f, 238.0f, rv_rgba(0, 0, 0, 180));
@@ -1080,7 +1087,9 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     rcam.down_hint = g_cam.up_down_hint;
     rcam.fov_y_deg = (pcar->turbo_timer > 0.0f) ? 68.0f : 62.0f;
     rcam.z_near    = 14.0f;
-    rcam.z_far     = RV_CLAMP(g_inf.far_clip, 6000.0f, 24000.0f);
+    /* Adaptive Far-Clip (NFSU2-style): trims unseen far geometry behind houses/fences when racing 5-8 cars! */
+    float max_far  = (g_racer_count >= 5) ? 7800.0f : 9000.0f;
+    rcam.z_far     = RV_CLAMP(g_inf.far_clip, 4800.0f, max_far);
 
     rv_render_begin(&rcam);
     if (g_has_skybox) {
@@ -1100,9 +1109,9 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         mtx.m[1][0] = it->rot[1]; mtx.m[1][1] = it->rot[4]; mtx.m[1][2] = it->rot[7]; mtx.m[1][3] = it->pos.y;
         mtx.m[2][0] = it->rot[2]; mtx.m[2][1] = it->rot[5]; mtx.m[2][2] = it->rot[8]; mtx.m[2][3] = it->pos.z;
         rv_vec3_t world_center = rv_mat4_mul_point(&mtx, im->bound_center);
-        float prop_max_d = (im->bound_radius < 45.0f) ? 3600.0f
-                         : ((im->bound_radius < 160.0f) ? 7800.0f : rcam.z_far);
-        if (!rv_render_sphere_visible_dist(world_center, im->bound_radius + 100.0f, prop_max_d, NULL)) continue;
+        float prop_max_d = (im->bound_radius < 45.0f) ? 2800.0f
+                         : ((im->bound_radius < 160.0f) ? 5400.0f : rcam.z_far);
+        if (!rv_render_sphere_visible_dist(world_center, im->bound_radius + 80.0f, prop_max_d, NULL)) continue;
         props_vis++;
         rv_render_mesh_transformed(im, &mtx, RV_TPAGE_USE_MESH);
     }
@@ -1110,12 +1119,13 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     /* Flush world/prop textured batches before rendering 3D skidmarks & effects */
     rv_render_flush();
 
-    /* Dynamic 3D Tire Skidmarks */
-    int skids_active = 0;
+    /* Dynamic 3D Tire Skidmarks (frustum + distance culled: skips offscreen/distant marks!) */
+    int skids_drawn = 0;
     for (int i = 0; i < RV_MAX_SKIDS; ++i) {
         const rv_skid_seg_t *sk = &g_skids[i];
         if (!sk->active) continue;
-        skids_active++;
+        if (!rv_render_sphere_visible_dist(sk->center, 55.0f, 2000.0f, NULL)) continue;
+        skids_drawn++;
         rv_render_quad_3d_flat(sk->p[0], sk->p[1], sk->p[2], sk->p[3], sk->rgba);
     }
 
@@ -1325,7 +1335,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
                        "TRI:%u M:%u/%u P:%d/%d",
                        st->tris_submitted, st->meshes_visible, st->meshes_tested, props_vis, g_fin.count);
         plat_draw_text(px + 8.0f, py + 136.0f, 0.92f, rv_rgba(175, 195, 215, 255),
-                       "CARS:%d/%d SKD:%d [SEL:HUD]", cars_vis, g_racer_count, skids_active);
+                       "CARS:%d/%d SKD:%d [SEL:HUD]", cars_vis, g_racer_count, skids_drawn);
     }
 
     plat_end_frame();

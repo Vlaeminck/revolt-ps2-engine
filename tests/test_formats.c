@@ -319,7 +319,12 @@ static void test_real_assets(const char *assets_root) {
         CHECK(rv_parse_fan(fan_raw, sz, &arena, &fan), "parse real nhood1.fan");
         CHECK(fan.count == 214 && fan.start_node == 10, "real nhood1.fan 214 nodes, start=10");
         CHECK(fan.nodes[10].next_link[0] >= 0 && fan.nodes[10].next_link[0] < fan.count, "real nhood1.fan valid link");
-        printf("[INFO] Real nhood1.fan: %d nodes, start=%d, dist=%.0f\n", fan.count, fan.start_node, (double)fan.total_dist);
+        /* Verify exact v0.7 +4/+8 offset fix: node 0 racing_line ~0.50, node 145 start_dist > 140000! */
+        CHECK(fan.nodes[0].racing_line > 0.45f && fan.nodes[0].racing_line < 0.55f, "nhood1.fan node 0 racing_line == 0.50");
+        CHECK(fan.nodes[145].racing_line > 0.30f && fan.nodes[145].racing_line < 0.45f && fan.nodes[145].start_dist > 140000.0f,
+              "nhood1.fan +4 racing_line and +8 start_dist exact offsets");
+        printf("[INFO] Real nhood1.fan: %d nodes, start=%d, dist=%.0f, n0_rline=%.2f\n",
+               fan.count, fan.start_node, (double)fan.total_dist, (double)fan.nodes[0].racing_line);
         free(fan_raw);
     }
 

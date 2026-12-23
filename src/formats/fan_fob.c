@@ -58,10 +58,12 @@ bool rv_parse_fan(const uint8_t *data, size_t size, rv_arena_t *arena, rv_fan_t 
     for (int16_t i = 0; i < count; ++i) {
         const uint8_t *p = data + 4u + (size_t)i * 76u;
         rv_fan_node_t *n = &nodes[i];
+        /* Verified exact Re-Volt .fan 76-byte layout:
+         * +0 prio/flags, +4 racing_line (0..1), +8 start_dist (remaining to finish), +12 overtake_line */
         n->priority      = rd_i32(p + 0);
-        n->start_dist    = rd_f32(p + 4);
-        n->racing_line   = RV_CLAMP(rd_f32(p + 8), 0.05f, 0.95f);
-        n->overtake_line = RV_CLAMP(rd_f32(p + 12), 0.05f, 0.95f);
+        n->racing_line   = RV_CLAMP(rd_f32(p + 4), 0.10f, 0.90f);
+        n->start_dist    = rd_f32(p + 8);
+        n->overtake_line = RV_CLAMP(rd_f32(p + 12), 0.10f, 0.90f);
         n->flags         = rd_i32(p + 16);
         n->racing_speed  = rd_i32(p + 24);
         n->prev_link[0]  = rd_i32(p + 28);
