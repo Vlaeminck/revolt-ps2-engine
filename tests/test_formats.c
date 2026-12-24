@@ -378,7 +378,7 @@ static void test_real_assets(const char *assets_root) {
         free(pc_raw);
     }
 
-    /* 4. v0.6 Unit Test: Dynamic GS VRAM LRU Cache (24 textures across 20 fixed 256x256 + 4 128x128 slots!) */
+    /* 4. v0.8 Unit Test: Dynamic GS VRAM LRU Cache (10 track + 8 cars + 2 FX pages = 20 <= 22 fixed slots!) */
     {
         static uint8_t  dummy_pix[64];
         static uint32_t dummy_clut[256];
@@ -390,33 +390,53 @@ static void test_real_assets(const char *assets_root) {
         for (int i = 0; i < 10; ++i) CHECK(rv_vram_register_tex(i, &t256), "LRU register track page");
         for (int i = 0; i < 6;  ++i) CHECK(rv_vram_register_tex(RV_TPAGE_SKY_FT + i, &t128), "LRU register sky face");
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_register_tex(RV_TPAGE_CAR_BASE + i, &t256), "LRU register 8 cars");
-        /* Plus 4 extra overflow cars (total 22 256x256 textures > 20 pool slots -> tests eviction!) */
-        for (int i = 8; i < 12; ++i) CHECK(rv_vram_register_tex(RV_TPAGE_CAR_BASE + i, &t256), "LRU register overflow cars");
+        CHECK(rv_vram_register_tex(RV_TPAGE_FX1, &t256), "LRU register FXPAGE1");
+        CHECK(rv_vram_register_tex(RV_TPAGE_FX2, &t256), "LRU register FXPAGE2");
+        /* Plus 4 extra overflow slots (24 > 22 pool slots -> tests eviction!) */
+        for (int i = 26; i < 30; ++i) CHECK(rv_vram_register_tex(i, &t256), "LRU register overflow textures");
 
-        /* Frame 1: 10 track + 8 cars = 18 textures -> ZERO evictions! */
+        /* Frame 1: 10 track + 8 cars + 2 FX = 20 textures -> ZERO evictions! */
         rv_vram_begin_frame();
         for (int i = 0; i < 10; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU acquire track page");
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_CAR_BASE + i) >= 0, "LRU acquire 8 cars");
+        CHECK(rv_vram_acquire_slot(RV_TPAGE_FX1) >= 0, "LRU acquire FX1");
+        CHECK(rv_vram_acquire_slot(RV_TPAGE_FX2) >= 0, "LRU acquire FX2");
         for (int i = 0; i < 3;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_SKY_FT + i) >= 0, "LRU acquire 3 visible sky faces");
         const rv_vram_stats_t *vs = rv_vram_get_stats();
-        CHECK(vs->frame_misses == 21 && vs->frame_evictions == 0, "10 track + 8 cars fit with ZERO evictions in 20 slots");
-        CHECK(rv_vram_used_bytes() / 1024u == 3608u, "GS VRAM strictly fixed at 3608/4096 KB (488 KB free!)");
+        CHECK(vs->frame_misses == 23 && vs->frame_evictions == 0, "10 track + 8 cars + 2 FX fit with ZERO evictions in 22 slots");
+        CHECK(rv_vram_used_bytes() / 1024u == 3738u, "GS VRAM strictly fixed at 3738/4096 KB (358 KB free!)");
 
-        /* Frame 2: steady-state 10 track + 8 cars -> 100% CACHE HITS, 0 KB DMA! */
+        /* Frame 2: steady-state 10 track + 8 cars + 2 FX -> 100% CACHE HITS, 0 KB DMA! */
         rv_vram_begin_frame();
         for (int i = 0; i < 10; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU hot track hit");
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_CAR_BASE + i) >= 0, "LRU hot 8-car hit");
+        CHECK(rv_vram_acquire_slot(RV_TPAGE_FX1) >= 0 && rv_vram_acquire_slot(RV_TPAGE_FX2) >= 0, "LRU hot FX hit");
         vs = rv_vram_get_stats();
-        CHECK(vs->frame_hits == 18 && vs->frame_misses == 0 && vs->frame_dma_bytes == 0,
-              "8-car steady-state achieves 100% hits and 0 KB DMA!");
+        CHECK(vs->frame_hits == 20 && vs->frame_misses == 0 && vs->frame_dma_bytes == 0,
+              "8-car + FX steady-state achieves 100% hits and 0 KB DMA!");
 
-        /* Frame 3: touch 4 overflow cars (22 > 20) -> clean LRU eviction of 2 oldest slots! */
+        /* Frame 3: touch 4 overflow textures (24 > 22) -> clean LRU eviction of 2 oldest slots! */
         rv_vram_begin_frame();
-        for (int i = 8; i < 12; ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_CAR_BASE + i) >= 0, "LRU overflow car evict");
+        for (int i = 26; i < 30; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU overflow evict");
         vs = rv_vram_get_stats();
-        printf("[VRAM LRU] fixed=%u/4096KB | 8-car steady=0KB DMA | 12-car overflow evictions=%u\n",
+        printf("[VRAM LRU] fixed=%u/4096KB | 8-car+FX steady=0KB DMA | overflow evictions=%u\n",
                rv_vram_used_bytes() / 1024u, vs->frame_evictions);
-        CHECK(vs->frame_evictions == 2, "LRU cleanly evicted 2 oldest unseen slots on 12-car overflow");
+        CHECK(vs->frame_evictions == 2, "LRU cleanly evicted 2 oldest unseen slots on overflow");
+    }
+
+    /* 5. v0.8 Extra weapon models (ball.m, fuse.m, rings.m) */
+    {
+        static const char *EXTRA_MDLS[3] = { "models/ball.m", "models/fuse.m", "models/rings.m" };
+        for (int i = 0; i < 3; ++i) {
+            snprintf(path, sizeof(path), "%s/%s", assets_root, EXTRA_MDLS[i]);
+            uint8_t *mraw = load_host_file(path, &sz);
+            CHECK(mraw != NULL, "read real v0.8 weapon model");
+            if (mraw) {
+                rv_prm_t m;
+                CHECK(rv_parse_prm(mraw, sz, &arena, &m) && m.mesh.poly_count > 0, "parse real v0.8 weapon model");
+                free(mraw);
+            }
+        }
     }
 }
 

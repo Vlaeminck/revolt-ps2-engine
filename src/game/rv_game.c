@@ -103,10 +103,14 @@ static int             g_inst_model_count = 0;
 static int             g_tpages_loaded = 0;
 static bool            g_has_skybox    = false;
 
-/* Shared MISC models (whip aerial, pickup bolt, firework, water balloon, star shield) */
+/* Shared MISC models (whip aerial, pickup bolt, all weapon models) + FX atlases */
 static rv_prm_t g_mdl_aerial, g_mdl_aerialt, g_mdl_pickup, g_mdl_firework, g_mdl_wbomb, g_mdl_star;
+static rv_prm_t g_mdl_ball, g_mdl_fuse, g_mdl_rings;
 static bool     g_has_aerial = false, g_has_aerialt = false, g_has_pickup = false;
 static bool     g_has_firework = false, g_has_wbomb = false, g_has_star = false;
+static bool     g_has_ball = false, g_has_fuse = false, g_has_rings = false;
+static bool     g_has_fx1 = false, g_has_fx2 = false;
+static int      g_debug_wpn_idx = 0;
 
 /* Racers (0 = Player, 1..2 = 2 AI Opponents) */
 static int                g_racer_count = 1;
@@ -434,13 +438,35 @@ static bool load_race_assets(int track_idx, int car_idx) {
     uint8_t *fob_buf = plat_vfs_read_file(path, &g_level_arena, &sz);
     if (fob_buf) rv_parse_fob(fob_buf, sz, &g_level_arena, &g_fob);
 
-    /* 4c. Shared MISC models (flexible antenna, pickup lightning, weapons) */
+    /* 4c. Shared MISC models (flexible antenna, pickup lightning, all 11 weapons) + Fxpage1/2 atlases */
     g_has_aerial   = load_misc_prm("MISC/AERIAL.PRM",   &g_mdl_aerial);
     g_has_aerialt  = load_misc_prm("MISC/AERIALT.PRM",  &g_mdl_aerialt);
     g_has_pickup   = load_misc_prm("MISC/PICKUP.PRM",   &g_mdl_pickup);
     g_has_firework = load_misc_prm("MISC/FIREWORK.PRM", &g_mdl_firework);
     g_has_wbomb    = load_misc_prm("MISC/WBOMB.PRM",    &g_mdl_wbomb);
     g_has_star     = load_misc_prm("MISC/STAR.PRM",     &g_mdl_star);
+    g_has_ball     = load_misc_prm("MISC/BALL.PRM",     &g_mdl_ball);
+    g_has_fuse     = load_misc_prm("MISC/FUSE.PRM",     &g_mdl_fuse);
+    g_has_rings    = load_misc_prm("MISC/RINGS.PRM",    &g_mdl_rings);
+
+    g_has_fx1 = false;
+    g_has_fx2 = false;
+    {
+        uint8_t *fx1b = plat_vfs_read_file("MISC/FXPAGE1.R2T", &g_level_arena, &sz);
+        if (fx1b && sz > 0) {
+            rv_tex_t fx1t;
+            if (rv_parse_r2t(fx1b, sz, &g_level_arena, &fx1t)) {
+                g_has_fx1 = rv_vram_register_tex(RV_TPAGE_FX1, &fx1t);
+            }
+        }
+        uint8_t *fx2b = plat_vfs_read_file("MISC/FXPAGE2.R2T", &g_level_arena, &sz);
+        if (fx2b && sz > 0) {
+            rv_tex_t fx2t;
+            if (rv_parse_r2t(fx2b, sz, &g_level_arena, &fx2t)) {
+                g_has_fx2 = rv_vram_register_tex(RV_TPAGE_FX2, &fx2t);
+            }
+        }
+    }
 
     /* 5. Load Player Car + up to 7 AI Opponents (all streamed through fixed GS VRAM LRU pool!) */
     int want_ai = ai_count_for_preset(g_ai_preset);
@@ -626,7 +652,13 @@ static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
     if (!hide_body) {
         rv_mat4_t body_mtx;
         rv_car_build_body_matrix(car, &body_mtx);
-        rv_render_mesh_transformed(&vis->body.mesh, &body_mtx, vis->vram_slot);
+
+        /* Bomb Hot-Potato: car turns charred black while fuse burns down! */
+        if (car->bomb_timer > 0.0f) {
+            rv_render_mesh_tinted(&vis->body.mesh, &body_mtx, vis->vram_slot, 0.16f, 0.16f, 0.18f);
+        } else {
+            rv_render_mesh_transformed(&vis->body.mesh, &body_mtx, vis->vram_slot);
+        }
 
         if (show_wheels) {
             for (int w = 0; w < 4; ++w) {
@@ -673,30 +705,82 @@ static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
             }
         }
 
-        /* Flexible 3-Segment RC Whip Antenna (Aerial.m + red/white Aerialt.m tip!) */
+        /* Flexible 3-Segment RC Whip Antenna (burns down like a fuse when carrying Bomb!) */
         if (high_detail && par->has_aerial && g_has_aerial) {
             rv_mat4_t segs[3], tip;
             if (rv_car_build_aerial_matrices(car, par, segs, &tip)) {
-                for (int s = 0; s < 3; ++s) {
+                int draw_segs = 3;
+                if (car->bomb_timer > 0.0f) {
+                    draw_segs = (car->bomb_timer > 6.6f) ? 3 : ((car->bomb_timer > 3.3f) ? 2 : 1);
+                }
+                for (int s = 0; s < draw_segs; ++s) {
                     rv_render_mesh_transformed(&g_mdl_aerial.mesh, &segs[s], RV_TPAGE_UNTEXTURED);
                 }
-                if (g_has_aerialt) {
+                if (car->bomb_timer > 0.0f) {
+                    /* Sizzling orange-red fuse ember at the burning antenna tip */
+                    float frac = RV_CLAMP(car->bomb_timer * 0.1f, 0.05f, 1.0f);
+                    rv_vec3_t fpos = rv_v3_add(car->pos, rv_v3_scale(car->down, -(14.0f + 36.0f * frac)));
+                    if (g_has_fuse) {
+                        rv_mat4_t fm;
+                        rv_mat4_translate(&fm, fpos.x, fpos.y, fpos.z);
+                        fm.m[0][0] = 5.5f; fm.m[1][1] = 5.5f; fm.m[2][2] = 5.5f;
+                        rv_render_mesh_tinted(&g_mdl_fuse.mesh, &fm, RV_TPAGE_UNTEXTURED, 2.0f, 0.9f, 0.2f);
+                    }
+                    float s_sz = 14.0f + 6.0f * sinf(g_weapons.anim_time * 32.0f);
+                    rv_render_billboard_fx(fpos, s_sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                           0.75f, 0.125f, 0.8125f, 0.1875f,
+                                           rv_rgba(255, 165, 35, 235), true);
+                } else if (g_has_aerialt) {
                     rv_render_mesh_transformed(&g_mdl_aerialt.mesh, &tip, RV_TPAGE_UNTEXTURED);
                 }
             }
         }
 
-        /* Star Shield orbiting golden star above roof */
-        if (car->shield_timer > 0.0f && g_has_star) {
-            rv_mat4_t sm, rm, sc, tmp;
-            float ang = g_weapons.anim_time * 5.0f;
-            rv_mat4_translate(&sm, car->pos.x, car->pos.y - 46.0f, car->pos.z);
-            rv_mat4_rot_y(&rm, ang);
-            rv_mat4_identity(&sc);
-            sc.m[0][0] = 0.45f; sc.m[1][1] = 0.45f; sc.m[2][2] = 0.45f;
-            rv_mat4_mul(&tmp, &rm, &sc);
-            rv_mat4_mul(&sm, &sm, &tmp);
-            rv_render_mesh_transformed(&g_mdl_star.mesh, &sm, RV_TPAGE_UNTEXTURED);
+        /* ---- Authentic 3D Energy Body Auras Wrapping the Car Chassis! ---- */
+        if (car->turbo_timer > 0.0f) {
+            /* BATTERY TURBO: Pulsing ORANGE energy aura hugging the exact 3D body silhouette! */
+            float pulse = 0.85f + 0.15f * sinf(g_weapons.anim_time * 12.0f);
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 3.6f * pulse,
+                                rv_rgba(255, 110, 8, 95), rv_rgba(255, 195, 28, 225),
+                                g_weapons.anim_time * 10.0f);
+        }
+        if (car->electro_timer > 0.0f) {
+            /* ELECTRO PULSE: Crackling ELECTRIC BLUE aura wrapping the entire car body! */
+            float pulse = 0.85f + 0.22f * sinf(g_weapons.anim_time * 22.0f);
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 4.0f * pulse,
+                                rv_rgba(24, 130, 255, 100), rv_rgba(145, 240, 255, 235),
+                                g_weapons.anim_time * 18.0f);
+        }
+        if (car->bomb_timer > 0.0f && car->bomb_timer < 3.5f) {
+            /* BOMB CRITICAL (<3.5s): Rapid flashing red-orange danger aura! */
+            float flash = 0.5f + 0.5f * sinf(g_weapons.anim_time * 28.0f);
+            if (flash > 0.35f) {
+                rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 3.8f,
+                                    rv_rgba(255, 40, 15, 95), rv_rgba(255, 140, 20, 215),
+                                    g_weapons.anim_time * 24.0f);
+            }
+        }
+        if (car->star_flash_timer > 0.0f) {
+            /* GLOBAL STAR: Golden energy burst wrapping car + spinning golden star overhead! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 4.4f,
+                                rv_rgba(255, 210, 40, 115), rv_rgba(255, 250, 140, 235),
+                                g_weapons.anim_time * 14.0f);
+            if (g_has_star) {
+                rv_mat4_t sm, rm, sc, tmp;
+                rv_mat4_translate(&sm, car->pos.x, car->pos.y - 46.0f, car->pos.z);
+                rv_mat4_rot_y(&rm, g_weapons.anim_time * 7.0f);
+                rv_mat4_identity(&sc);
+                sc.m[0][0] = 0.55f; sc.m[1][1] = 0.55f; sc.m[2][2] = 0.55f;
+                rv_mat4_mul(&tmp, &rm, &sc);
+                rv_mat4_mul(&sm, &sm, &tmp);
+                rv_render_mesh_transformed(&g_mdl_star.mesh, &sm, RV_TPAGE_UNTEXTURED);
+            }
+        }
+        if (car->zapped_timer > 0.0f) {
+            /* Short-circuited victim: crackling electric cyan sparks over hood! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 2.4f,
+                                rv_rgba(70, 110, 255, 65), rv_rgba(170, 225, 255, 185),
+                                g_weapons.anim_time * 30.0f);
         }
     }
     return true;
@@ -716,16 +800,33 @@ static void render_pickups_and_weapons(void) {
             rv_mat4_mul(&mtx, &tm, &rm);
             rv_render_mesh_transformed(&g_mdl_pickup.mesh, &mtx, RV_TPAGE_UNTEXTURED);
         }
+
+        /* 1b. Clone Pick Ups (decoy traps — subtly pulsing reddish-gold for owner!) */
+        for (int i = 0; i < RV_MAX_CLONES; ++i) {
+            const rv_clone_node_t *cl = &g_weapons.clones[i];
+            if (!cl->active) continue;
+            if (!rv_render_sphere_visible(cl->pos, 60.0f)) continue;
+            float bob = sinf(cl->spin_phase * 1.4f) * 6.0f;
+            rv_mat4_t tm, rm, mtx;
+            rv_mat4_translate(&tm, cl->pos.x, cl->pos.y - 18.0f + bob, cl->pos.z);
+            rv_mat4_rot_y(&rm, cl->spin_phase);
+            rv_mat4_mul(&mtx, &tm, &rm);
+            if (cl->owner == 0) {
+                rv_render_mesh_tinted(&g_mdl_pickup.mesh, &mtx, RV_TPAGE_UNTEXTURED, 1.35f, 0.65f, 0.55f);
+            } else {
+                rv_render_mesh_transformed(&g_mdl_pickup.mesh, &mtx, RV_TPAGE_UNTEXTURED);
+            }
+        }
     }
 
     /* 2. Active Projectiles (Firework Rocket & Water Balloon) */
     for (int i = 0; i < RV_MAX_PROJECTILES; ++i) {
         const rv_projectile_t *pr = &g_weapons.projectiles[i];
         if (!pr->active) continue;
-        if (!rv_render_sphere_visible(pr->pos, 80.0f)) continue;
+        if (!rv_render_sphere_visible(pr->pos, 90.0f)) continue;
 
         if (pr->kind == RV_PWR_FIREWORK && g_has_firework) {
-            /* Orient rocket nose (+Y of firework.m runs -70..+70) along velocity direction */
+            /* Right-handed (det=+1) rocket orientation: firework.m axis -Y -> nose along +vel */
             rv_vec3_t dir = rv_v3_norm(pr->vel);
             rv_vec3_t ax_y = rv_v3_scale(dir, -1.0f);
             rv_vec3_t ax_x = rv_v3_cross(ax_y, rv_v3(0.0f, 1.0f, 0.0f));
@@ -734,18 +835,44 @@ static void render_pickups_and_weapons(void) {
             rv_vec3_t ax_z = rv_v3_norm(rv_v3_cross(ax_x, ax_y));
             rv_mat4_t mtx;
             rv_mat4_identity(&mtx);
-            float sc = 0.55f;
+            float sc = 0.85f;
             mtx.m[0][0] = ax_x.x * sc; mtx.m[0][1] = ax_y.x * sc; mtx.m[0][2] = ax_z.x * sc; mtx.m[0][3] = pr->pos.x;
             mtx.m[1][0] = ax_x.y * sc; mtx.m[1][1] = ax_y.y * sc; mtx.m[1][2] = ax_z.y * sc; mtx.m[1][3] = pr->pos.y;
             mtx.m[2][0] = ax_x.z * sc; mtx.m[2][1] = ax_y.z * sc; mtx.m[2][2] = ax_z.z * sc; mtx.m[2][3] = pr->pos.z;
-            rv_render_mesh_transformed(&g_mdl_firework.mesh, &mtx, RV_TPAGE_UNTEXTURED);
+            rv_render_mesh_tinted(&g_mdl_firework.mesh, &mtx, RV_TPAGE_UNTEXTURED, 1.85f, 1.10f, 0.65f);
+            /* Glowing orange rocket thruster flare right behind tail */
+            rv_vec3_t tail = rv_v3_mad(pr->pos, dir, -28.0f);
+            rv_render_billboard_fx(tail, 22.0f, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                   0.25f, 0.0f, 0.50f, 0.25f,
+                                   rv_rgba(255, 185, 50, 230), true);
         } else if (pr->kind == RV_PWR_WBALLOON && g_has_wbomb) {
-            rv_mat4_t tm, sc, mtx;
+            rv_mat4_t tm, rm, sc, tmp, mtx;
             rv_mat4_translate(&tm, pr->pos.x, pr->pos.y, pr->pos.z);
+            rv_mat4_rot_y(&rm, g_weapons.anim_time * 6.0f);
             rv_mat4_identity(&sc);
-            sc.m[0][0] = 0.42f; sc.m[1][1] = 0.42f; sc.m[2][2] = 0.42f;
-            rv_mat4_mul(&mtx, &tm, &sc);
-            rv_render_mesh_transformed(&g_mdl_wbomb.mesh, &mtx, RV_TPAGE_UNTEXTURED);
+            sc.m[0][0] = 0.55f; sc.m[1][1] = 0.55f; sc.m[2][2] = 0.55f;
+            rv_mat4_mul(&tmp, &rm, &sc);
+            rv_mat4_mul(&mtx, &tm, &tmp);
+            rv_render_mesh_tinted(&g_mdl_wbomb.mesh, &mtx, RV_TPAGE_UNTEXTURED, 0.55f, 1.40f, 2.20f);
+        }
+    }
+
+    /* 2b. Heavy Rolling Steel Ball Bearings (models/ball.m, r=26u) */
+    if (g_has_ball) {
+        for (int i = 0; i < RV_MAX_BALLS; ++i) {
+            const rv_ball_bearing_t *b = &g_weapons.balls[i];
+            if (!b->active) continue;
+            if (!rv_render_sphere_visible(b->pos, 48.0f)) continue;
+            rv_mat4_t tm, rx, ry, sc, tmp1, tmp2, mtx;
+            rv_mat4_translate(&tm, b->pos.x, b->pos.y, b->pos.z);
+            rv_mat4_rot_x(&rx, b->roll_angle);
+            rv_mat4_rot_y(&ry, b->roll_angle * 0.5f);
+            rv_mat4_identity(&sc);
+            sc.m[0][0] = 0.27f; sc.m[1][1] = 0.27f; sc.m[2][2] = 0.27f;
+            rv_mat4_mul(&tmp1, &ry, &rx);
+            rv_mat4_mul(&tmp2, &tmp1, &sc);
+            rv_mat4_mul(&mtx, &tm, &tmp2);
+            rv_render_mesh_tinted(&g_mdl_ball.mesh, &mtx, RV_TPAGE_UNTEXTURED, 1.15f, 1.25f, 1.35f);
         }
     }
 
@@ -754,7 +881,7 @@ static void render_pickups_and_weapons(void) {
         const rv_oil_slick_t *oil = &g_weapons.oils[i];
         if (!oil->active) continue;
         if (!rv_render_sphere_visible(oil->pos, 64.0f)) continue;
-        float r = 46.0f;
+        float r = 48.0f;
         float y = oil->pos.y - 2.0f;
         rv_render_quad_3d_flat(
             rv_v3(oil->pos.x - r, y, oil->pos.z - r),
@@ -763,28 +890,33 @@ static void render_pickups_and_weapons(void) {
             rv_v3(oil->pos.x - r, y, oil->pos.z + r),
             rv_rgba(12, 12, 22, 215)
         );
-        float r2 = 24.0f;
+        float r2 = 25.0f;
         rv_render_quad_3d_flat(
             rv_v3(oil->pos.x - r2, y - 0.8f, oil->pos.z - r2),
             rv_v3(oil->pos.x + r2, y - 0.8f, oil->pos.z - r2),
             rv_v3(oil->pos.x + r2, y - 0.8f, oil->pos.z + r2),
             rv_v3(oil->pos.x - r2, y - 0.8f, oil->pos.z + r2),
-            rv_rgba(48, 32, 82, 165)
+            rv_rgba(52, 34, 88, 175)
         );
     }
 
-    /* 4. Expanding 3D Shockwave Rings */
+    /* 4. Traveling Electric Blue Shockwave Orbs + Energy Rings! */
     for (int i = 0; i < RV_MAX_SHOCKWAVES; ++i) {
         const rv_shockwave_t *sw = &g_weapons.shockwaves[i];
         if (!sw->active) continue;
-        float r_out = sw->radius;
-        float r_in  = RV_MAX(sw->radius - 26.0f, 4.0f);
-        float y     = sw->pos.y - 10.0f;
-        uint8_t a   = (uint8_t)RV_CLAMP((int)(sw->life * 420.0f), 40, 220);
-        uint32_t col = rv_rgba(95, 235, 255, a);
-        for (int s = 0; s < 12; ++s) {
-            float a0 = ((float)s       / 12.0f) * RV_TWO_PI;
-            float a1 = ((float)(s + 1) / 12.0f) * RV_TWO_PI;
+        if (!rv_render_sphere_visible(sw->pos, 180.0f)) continue;
+        float pulse = 52.0f + 16.0f * sinf(g_weapons.anim_time * 22.0f);
+        rv_render_billboard_fx(sw->pos, pulse, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                               0.0f, 0.25f, 0.25f, 0.50f,
+                               rv_rgba(95, 225, 255, 240), true);
+        /* Outer crackling ground wave ring */
+        float r_out = 96.0f + 22.0f * sinf(g_weapons.anim_time * 18.0f);
+        float r_in  = r_out - 20.0f;
+        float y     = sw->pos.y + 8.0f;
+        uint32_t col = rv_rgba(70, 210, 255, 190);
+        for (int s = 0; s < 10; ++s) {
+            float a0 = ((float)s       / 10.0f) * RV_TWO_PI;
+            float a1 = ((float)(s + 1) / 10.0f) * RV_TWO_PI;
             float c0 = cosf(a0), s0 = sinf(a0);
             float c1 = cosf(a1), s1 = sinf(a1);
             rv_render_quad_3d_flat(
@@ -796,19 +928,93 @@ static void render_pickups_and_weapons(void) {
             );
         }
     }
+
+    /* 5. Active 3D Electro Pulse Lightning Bolts connecting cars! */
+    for (int i = 0; i < g_weapons.arc_count; ++i) {
+        const rv_electro_arc_t *arc = &g_weapons.arcs[i];
+        if (!arc->active) continue;
+        rv_render_bolt_3d(arc->from, arc->to, 4.5f, rv_rgba(120, 230, 255, 235), arc->seed);
+    }
+
+    /* 6. Lightweight FX Particles (Fire explosions, water splashes, sparks, electric bursts) */
+    for (int i = 0; i < RV_MAX_FX_PARTICLES; ++i) {
+        const rv_fx_particle_t *p = &g_weapons.particles[i];
+        if (!p->active) continue;
+        float t = RV_CLAMP(p->age / RV_MAX(p->max_age, 0.05f), 0.0f, 1.0f);
+        uint8_t a = (uint8_t)RV_CLAMP((int)((1.0f - t) * 240.0f), 0, 240);
+        float sz  = p->size * (0.75f + 0.65f * t);
+        if (p->kind == RV_FX_EXPLOSION) {
+            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                   0.25f, 0.0f, 0.50f, 0.25f,
+                                   rv_rgba(255, 195, 70, a), true);
+        } else if (p->kind == RV_FX_WATER_SPLASH) {
+            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                   0.50f, 0.25f, 0.75f, 0.50f,
+                                   rv_rgba(110, 205, 255, a), true);
+        } else if (p->kind == RV_FX_ELECTRIC) {
+            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                   0.0f, 0.25f, 0.25f, 0.50f,
+                                   rv_rgba(125, 230, 255, a), true);
+        } else {
+            rv_render_billboard_fx(p->pos, sz * 0.7f, g_has_fx1 ? RV_TPAGE_FX1 : -1,
+                                   0.75f, 0.125f, 0.8125f, 0.1875f,
+                                   rv_rgba(255, 165, 45, a), true);
+        }
+    }
+}
+
+static void compute_all_ranks(int ranks_out[RV_MAX_RACERS]) {
+    float td = (g_fan.total_dist > 100.0f) ? g_fan.total_dist : 150000.0f;
+    float scores[RV_MAX_RACERS];
+    scores[0] = (float)g_lap_num * td + rv_fan_node_progress(&g_fan, g_player_fan_node);
+    for (int c = 1; c < g_racer_count; ++c) {
+        scores[c] = (float)g_racer_ai[c].lap_num * td + rv_fan_node_progress(&g_fan, g_racer_ai[c].cur_node);
+    }
+    for (int a = 0; a < g_racer_count; ++a) {
+        int rank = 1;
+        for (int b = 0; b < g_racer_count; ++b) {
+            if (b != a && scores[b] > scores[a]) rank++;
+        }
+        ranks_out[a] = rank;
+    }
 }
 
 static int compute_player_position(void) {
     if (g_racer_count <= 1 || g_fan.count <= 0) return 1;
-    /* Exact millimeter progress using .fan start_dist (works with non-sequential node IDs!) */
-    float td = (g_fan.total_dist > 100.0f) ? g_fan.total_dist : 150000.0f;
-    float p_score = (float)g_lap_num * td + rv_fan_node_progress(&g_fan, g_player_fan_node);
-    int pos = 1;
-    for (int c = 1; c < g_racer_count; ++c) {
-        float a_score = (float)g_racer_ai[c].lap_num * td + rv_fan_node_progress(&g_fan, g_racer_ai[c].cur_node);
-        if (a_score > p_score) pos++;
+    int ranks[RV_MAX_RACERS];
+    compute_all_ranks(ranks);
+    return ranks[0];
+}
+
+static const char *car_rating_label(int rating) {
+    switch (rating) {
+        case 0:  return "ROOKIE";
+        case 1:  return "AMATEUR";
+        case 2:  return "ADVANCED";
+        case 3:  return "SEMI-PRO";
+        case 4:  return "PRO";
+        default: return "SPECIAL";
     }
-    return pos;
+}
+
+/* Official 32x32 icon UV coordinates (in pixels on 256x256 gfx/Fxpage2.BMP) for all 11 pickups! */
+static void powerup_fx2_uv(rv_powerup_t p, float *u0, float *v0, float *u1, float *v1) {
+    float x = 160.0f, y = 224.0f;
+    switch (p) {
+        case RV_PWR_BATTERY:       x =  32.0f; y = 192.0f; break;
+        case RV_PWR_FIREWORK:      x =  64.0f; y = 224.0f; break;
+        case RV_PWR_FIREWORK_PACK: x =  96.0f; y = 224.0f; break;
+        case RV_PWR_WBALLOON:      x = 128.0f; y = 224.0f; break;
+        case RV_PWR_SHOCKWAVE:     x =   0.0f; y = 224.0f; break;
+        case RV_PWR_OIL:           x = 192.0f; y = 224.0f; break;
+        case RV_PWR_ELECTRO:       x = 224.0f; y = 224.0f; break;
+        case RV_PWR_BALL:          x =   0.0f; y = 192.0f; break;
+        case RV_PWR_CLONE:         x = 160.0f; y = 224.0f; break;
+        case RV_PWR_BOMB:          x =  32.0f; y = 224.0f; break;
+        case RV_PWR_GLOBAL_STAR:   x =  96.0f; y = 192.0f; break;
+        default: break;
+    }
+    *u0 = x; *v0 = y; *u1 = x + 32.0f; *v1 = y + 32.0f;
 }
 
 static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
@@ -857,9 +1063,9 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     /* Header banner */
     plat_draw_rect(32.0f, 16.0f, 576.0f, 54.0f, rv_rgba(22, 38, 76, 230));
     plat_draw_rect(32.0f, 66.0f, 576.0f, 4.0f,  rv_rgba(255, 195, 30, 255));
-    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.7");
+    plat_draw_text(48.0f, 22.0f, 2.1f, rv_rgba(255, 215, 40, 255), "RE-VOLT PS2 ENGINE v0.8");
     plat_draw_text(48.0f, 48.0f, 0.98f, rv_rgba(165, 220, 255, 255),
-                   "VU0 COP2 + OUTCODE CULL + SMART AI + VRAM LRU + PROFILER");
+                   "ALL 11 POWER-UPS + 3D BODY AURAS + GS FOG + VU0 60FPS");
 
     /* Selection box (5 rows: Track, Car + Stats, Mode, Opponents, Start) */
     plat_draw_rect(40.0f, 76.0f, 560.0f, 238.0f, rv_rgba(0, 0, 0, 180));
@@ -894,7 +1100,8 @@ static void run_menu_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     draw_stat_bar(248.0f, 150.0f, 132.0f, "ACC", (acc_disp - 3.0f) / 9.5f,        rv_rgba(255, 200, 55, 255), s_acc);
     draw_stat_bar(416.0f, 150.0f, 118.0f, "WGT", (ce->mass - 0.6f) / 2.6f,        rv_rgba(110, 195, 255, 255), s_wgt);
     plat_draw_text(62.0f, 168.0f, 0.92f, rv_rgba(180, 215, 245, 255),
-                   "ENGINE: %s  |  DRIVE: %s  |  L1/R1: PAGE +/-5", ce->fuel_cls, ce->drive);
+                   "RATING: %-8s  ENGINE: %s  DRIVE: %s  L1/R1:+/-5",
+                   car_rating_label(ce->rating), ce->fuel_cls, ce->drive);
 
     const char *mode_lbl = (g_handling_mode == RV_HANDLING_ARCADE) ? "ARCADE" : "SIMULATION";
     const char *mode_desc = (g_handling_mode == RV_HANDLING_ARCADE)
@@ -977,10 +1184,16 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     if (pad->buttons & RV_BTN_RIGHT) steer =  1.0f;
     p_in.steer = RV_CLAMP(steer, -1.0f, 1.0f);
 
-    /* Fire Power-Up with L2! */
+    /* Fire Power-Up with L2! (Hold L1 rear-view + L2 to toss Water Balloon / Ball backward!) */
     uint32_t wpn_sfx = 0;
+    if (g_hud_mode == 2 && (pad->pressed & RV_BTN_UP)) {
+        /* Debug quick-test weapon cycler when HW PROFILER is visible! */
+        g_debug_wpn_idx = (g_debug_wpn_idx % RV_PWR_COUNT) + 1;
+        rv_weapons_give_powerup(&g_weapons, 0, (rv_powerup_t)g_debug_wpn_idx, g_racer_phys);
+        wpn_sfx |= RV_WPN_SFX_PICKUP;
+    }
     if (pad->pressed & RV_BTN_L2) {
-        wpn_sfx |= rv_weapons_fire(&g_weapons, 0, g_racer_phys, g_racer_params, g_racer_count);
+        wpn_sfx |= rv_weapons_fire(&g_weapons, 0, g_racer_phys, g_racer_params, g_racer_count, look_back);
     }
 
     /* Step Player + up to 7 AI cars through the EXACT SAME 6-DOF physics engine! */
@@ -995,20 +1208,26 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
         rv_car_step(&g_racer_phys[c], &g_racer_params[c], &g_ncp, &inst_cols, &ai_in, dt);
         record_car_skidmarks(c);
         if (rv_weapons_ai_should_fire(&g_weapons, c, g_racer_phys, g_racer_count)) {
-            wpn_sfx |= rv_weapons_fire(&g_weapons, c, g_racer_phys, g_racer_params, g_racer_count);
+            wpn_sfx |= rv_weapons_fire(&g_weapons, c, g_racer_phys, g_racer_params, g_racer_count, false);
         }
     }
 
-    /* Resolve elastic 6-DOF car-vs-car collisions between all pairs */
+    /* Resolve elastic 6-DOF car-vs-car collisions & Hot-Potato Bomb passing! */
     for (int a = 0; a < g_racer_count; ++a) {
         for (int b = a + 1; b < g_racer_count; ++b) {
-            rv_cars_resolve_collision(&g_racer_phys[a], &g_racer_params[a],
-                                      &g_racer_phys[b], &g_racer_params[b]);
+            if (rv_cars_resolve_collision(&g_racer_phys[a], &g_racer_params[a],
+                                          &g_racer_phys[b], &g_racer_params[b])) {
+                wpn_sfx |= rv_weapons_on_car_bump(&g_weapons, a, b, g_racer_phys);
+            }
         }
     }
 
-    /* Step pickups, roulette, projectiles, oil slicks & shockwaves */
-    wpn_sfx |= rv_weapons_update(&g_weapons, g_racer_phys, g_racer_params, g_racer_count, &g_ncp, dt);
+    /* Compute real-time race ranks (1..8) for authentic position-weighted pickup odds! */
+    int racer_ranks[RV_MAX_RACERS];
+    compute_all_ranks(racer_ranks);
+
+    /* Step all 11 pickups, roulette, projectiles, balls, clones, shockwaves, bombs & FX particles */
+    wpn_sfx |= rv_weapons_update(&g_weapons, g_racer_phys, g_racer_params, racer_ranks, g_racer_count, &g_ncp, dt);
 
     rv_car_state_t  *pcar = &g_racer_phys[0];
     rv_car_params_t *ppar = &g_racer_params[0];
@@ -1020,16 +1239,22 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     if (pcar->collision_impulse > 160.0f) {
         ps2_audio_play_crash(RV_CLAMP(pcar->collision_impulse / 900.0f, 0.2f, 1.0f));
     }
-    if (wpn_sfx & RV_WPN_SFX_HIT) {
-        ps2_audio_play_crash(0.95f);
+    if (wpn_sfx & RV_WPN_SFX_BOMB_BOOM) {
+        ps2_audio_play_crash(1.0f);
+    } else if (wpn_sfx & RV_WPN_SFX_HIT) {
+        ps2_audio_play_crash(0.92f);
+    } else if (wpn_sfx & RV_WPN_SFX_ELECTRO) {
+        ps2_audio_play_sweep(1320.0f, 440.0f, 0.24f);
     } else if (wpn_sfx & RV_WPN_SFX_SHOCKWAVE) {
         ps2_audio_play_sweep(780.0f, 160.0f, 0.28f);
     } else if (wpn_sfx & RV_WPN_SFX_TURBO) {
-        ps2_audio_play_sweep(420.0f, 1280.0f, 0.22f);
+        ps2_audio_play_sweep(420.0f, 1340.0f, 0.24f);
     } else if (wpn_sfx & RV_WPN_SFX_FIRE) {
         ps2_audio_play_sweep(980.0f, 320.0f, 0.14f);
     } else if (wpn_sfx & RV_WPN_SFX_PICKUP) {
         ps2_audio_play_sweep(560.0f, 1180.0f, 0.14f);
+    } else if (wpn_sfx & RV_WPN_SFX_BOMB_TICK) {
+        ps2_audio_play_beep(920.0f, 0.05f);
     } else if (wpn_sfx & RV_WPN_SFX_OIL) {
         ps2_audio_play_sweep(300.0f, 180.0f, 0.12f);
     }
@@ -1222,27 +1447,91 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
     plat_draw_text(36.0f, 80.0f, 0.95f, rv_rgba(165, 205, 240, 255),
                    "%.18s [%s]", g_inf.name, (g_handling_mode == RV_HANDLING_ARCADE) ? "ARC" : "SIM");
 
-    /* Active Power-Up / Roulette Box (bottom-left safe area) */
+    /* Firework Lock-On Target Reticle (Fxpage1.BMP white crosshair over locked rival!) */
     const rv_racer_weapon_t *pslot = &g_weapons.slots[0];
-    if (pslot->roulette_timer > 0.0f || pslot->held != RV_PWR_NONE ||
-        pcar->turbo_timer > 0.0f || pcar->shield_timer > 0.0f || pcar->oil_spin_timer > 0.0f) {
-        plat_draw_rect(28.0f, 362.0f, 228.0f, 58.0f, rv_rgba(12, 22, 46, 190));
+    if (pslot->roulette_timer <= 0.0f &&
+        (pslot->held == RV_PWR_FIREWORK || pslot->held == RV_PWR_FIREWORK_PACK)) {
+        int tgt = rv_weapons_find_lock_target(g_racer_phys, 0, g_racer_count);
+        if (tgt > 0) {
+            float sx = 0.0f, sy = 0.0f;
+            rv_vec3_t tpos = rv_v3(g_racer_phys[tgt].pos.x, g_racer_phys[tgt].pos.y - 16.0f, g_racer_phys[tgt].pos.z);
+            if (rv_render_project_point(tpos, &sx, &sy)) {
+                float rsz = 20.0f + 3.0f * sinf(g_weapons.anim_time * 16.0f);
+                if (g_has_fx1) {
+                    rv_render_hud_sprite(RV_TPAGE_FX1, sx - rsz, sy - rsz, rsz * 2.0f, rsz * 2.0f,
+                                         32.0f, 224.0f, 64.0f, 256.0f, rv_rgba(255, 85, 45, 255), true);
+                } else {
+                    plat_draw_text(sx - 12.0f, sy - 6.0f, 1.3f, rv_rgba(255, 70, 50, 255), "[+]");
+                }
+            }
+        }
+    }
+
+    /* Official Re-Volt Power-Up HUD Box (Fxpage2.BMP metallic frame + all 11 icons + live timers!) */
+    bool show_pwr_box = (pslot->roulette_timer > 0.0f || pslot->held != RV_PWR_NONE ||
+                         pcar->turbo_timer > 0.0f || pcar->electro_timer > 0.0f ||
+                         pcar->bomb_timer > 0.0f || pcar->zapped_timer > 0.0f ||
+                         pcar->water_slow_timer > 0.0f || pcar->oil_spin_timer > 0.0f ||
+                         pcar->star_flash_timer > 0.0f);
+    if (show_pwr_box) {
+        float bx = 28.0f, by = 354.0f;
+        plat_draw_rect(bx, by, 260.0f, 68.0f, rv_rgba(8, 16, 36, 195));
+
+        /* Pick which icon to render inside the official metallic frame */
+        rv_powerup_t icon_pwr = RV_PWR_NONE;
+        if (pslot->roulette_timer > 0.0f)       icon_pwr = pslot->roulette_show;
+        else if (pslot->held != RV_PWR_NONE)    icon_pwr = pslot->held;
+        else if (pcar->bomb_timer > 0.0f)       icon_pwr = RV_PWR_BOMB;
+        else if (pcar->turbo_timer > 0.0f)      icon_pwr = RV_PWR_BATTERY;
+        else if (pcar->electro_timer > 0.0f)    icon_pwr = RV_PWR_ELECTRO;
+        else if (pcar->star_flash_timer > 0.0f) icon_pwr = RV_PWR_GLOBAL_STAR;
+        else if (pcar->oil_spin_timer > 0.0f)   icon_pwr = RV_PWR_OIL;
+        else if (pcar->water_slow_timer > 0.0f) icon_pwr = RV_PWR_WBALLOON;
+
+        if (g_has_fx2) {
+            /* Official metallic Re-Volt pickup frame (192..256, 152..220 on Fxpage2.BMP) */
+            rv_render_hud_sprite(RV_TPAGE_FX2, bx + 6.0f, by + 6.0f, 56.0f, 56.0f,
+                                 192.0f, 152.0f, 256.0f, 220.0f, rv_rgba(255, 255, 255, 255), false);
+            if (icon_pwr != RV_PWR_NONE) {
+                float u0, v0, u1, v1;
+                powerup_fx2_uv(icon_pwr, &u0, &v0, &u1, &v1);
+                rv_render_hud_sprite(RV_TPAGE_FX2, bx + 12.0f, by + 12.0f, 44.0f, 44.0f,
+                                     u0, v0, u1, v1, rv_rgba(255, 255, 255, 255), false);
+            }
+        }
+
+        float tx = bx + 68.0f;
         if (pslot->roulette_timer > 0.0f) {
-            plat_draw_text(38.0f, 370.0f, 1.1f, rv_rgba(255, 230, 80, 255), "PICKUP ROULETTE...");
-            plat_draw_text(38.0f, 390.0f, 1.35f, rv_rgba(120, 240, 255, 255), "%s",
+            plat_draw_text(tx, by + 12.0f, 1.05f, rv_rgba(255, 230, 80, 255), "PICKUP ROULETTE...");
+            plat_draw_text(tx, by + 34.0f, 1.25f, rv_rgba(120, 240, 255, 255), "%s",
                            rv_powerup_name(pslot->roulette_show));
         } else if (pslot->held != RV_PWR_NONE) {
-            plat_draw_text(38.0f, 370.0f, 1.1f, rv_rgba(140, 255, 160, 255), "POWER-UP READY [L2]:");
-            plat_draw_text(38.0f, 390.0f, 1.35f, rv_rgba(255, 235, 70, 255), "%s",
+            if (pslot->ammo > 1) {
+                plat_draw_text(tx, by + 12.0f, 1.05f, rv_rgba(140, 255, 160, 255),
+                               "READY [L2]  AMMO x%d", pslot->ammo);
+            } else {
+                plat_draw_text(tx, by + 12.0f, 1.05f, rv_rgba(140, 255, 160, 255), "POWER-UP [L2]:");
+            }
+            plat_draw_text(tx, by + 34.0f, 1.25f, rv_rgba(255, 235, 70, 255), "%s",
                            rv_powerup_name(pslot->held));
+        } else if (pcar->bomb_timer > 0.0f) {
+            uint32_t bcol = (pcar->bomb_timer < 3.0f) ? rv_rgba(255, 65, 45, 255) : rv_rgba(255, 175, 55, 255);
+            plat_draw_text(tx, by + 12.0f, 1.15f, bcol, "BOMB! BUMP A RIVAL!");
+            plat_draw_text(tx, by + 34.0f, 1.50f, bcol, "BOOM IN %.1fS", pcar->bomb_timer);
         } else if (pcar->turbo_timer > 0.0f) {
-            plat_draw_text(38.0f, 382.0f, 1.5f, rv_rgba(90, 255, 130, 255),
-                           "BATTERY TURBO %.1fS", pcar->turbo_timer);
-        } else if (pcar->shield_timer > 0.0f) {
-            plat_draw_text(38.0f, 382.0f, 1.5f, rv_rgba(255, 230, 75, 255),
-                           "STAR SHIELD %.1fS", pcar->shield_timer);
+            plat_draw_text(tx, by + 12.0f, 1.05f, rv_rgba(255, 165, 40, 255), "ORANGE AURA ACTIVE");
+            plat_draw_text(tx, by + 34.0f, 1.40f, rv_rgba(255, 185, 50, 255), "BATTERY %.1fS", pcar->turbo_timer);
+        } else if (pcar->electro_timer > 0.0f) {
+            plat_draw_text(tx, by + 12.0f, 1.05f, rv_rgba(90, 215, 255, 255), "BLUE AURA ACTIVE");
+            plat_draw_text(tx, by + 34.0f, 1.40f, rv_rgba(120, 235, 255, 255), "ELECTRO %.1fS", pcar->electro_timer);
+        } else if (pcar->zapped_timer > 0.0f) {
+            plat_draw_text(tx, by + 22.0f, 1.35f, rv_rgba(145, 195, 255, 255), "ZAPPED! %.1fS", pcar->zapped_timer);
+        } else if (pcar->water_slow_timer > 0.0f) {
+            plat_draw_text(tx, by + 22.0f, 1.35f, rv_rgba(105, 205, 255, 255), "DRENCHED! %.1fS", pcar->water_slow_timer);
         } else if (pcar->oil_spin_timer > 0.0f) {
-            plat_draw_text(38.0f, 382.0f, 1.5f, rv_rgba(255, 110, 90, 255), "OIL SPINOUT!");
+            plat_draw_text(tx, by + 22.0f, 1.35f, rv_rgba(255, 110, 90, 255), "OIL SPINOUT!");
+        } else if (pcar->star_flash_timer > 0.0f) {
+            plat_draw_text(tx, by + 22.0f, 1.35f, rv_rgba(255, 235, 75, 255), "GLOBAL PULSE!");
         }
     }
 
@@ -1358,7 +1647,7 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
                        "TRI:%u M:%u/%u P:%d/%d",
                        st->tris_submitted, st->meshes_visible, st->meshes_tested, props_vis, g_fin.count);
         plat_draw_text(px + 8.0f, py + 136.0f, 0.92f, rv_rgba(175, 195, 215, 255),
-                       "CARS:%d/%d SKD:%d [SEL:HUD]", cars_vis, g_racer_count, skids_drawn);
+                       "CARS:%d/%d SKD:%d [UP:WPN SEL:HUD]", cars_vis, g_racer_count, skids_drawn);
     }
 
     plat_end_frame();

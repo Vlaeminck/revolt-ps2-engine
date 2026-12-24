@@ -111,7 +111,7 @@ def resolve_rel_ci(root: Path, rel_str: str) -> Path | None:
     return cur
 
 
-def stage_misc_models(assets_root: Path, iso_root: Path) -> int:
+def stage_misc_models(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jobs: list) -> int:
     misc_map = [
         ("cars/misc/Aerial.m",  "AERIAL.PRM"),
         ("cars/misc/Aerialt.m", "AERIALT.PRM"),
@@ -119,6 +119,9 @@ def stage_misc_models(assets_root: Path, iso_root: Path) -> int:
         ("models/firework.m",   "FIREWORK.PRM"),
         ("models/wbomb.m",      "WBOMB.PRM"),
         ("models/star.m",       "STAR.PRM"),
+        ("models/ball.m",       "BALL.PRM"),
+        ("models/fuse.m",       "FUSE.PRM"),
+        ("models/rings.m",      "RINGS.PRM"),
     ]
     dst = iso_root / "MISC"
     dst.mkdir(parents=True, exist_ok=True)
@@ -130,7 +133,13 @@ def stage_misc_models(assets_root: Path, iso_root: Path) -> int:
             ok += 1
         else:
             print(f"[WARN] Shared misc model missing: {rel_src}")
-    print(f"[MISC] Staged {ok}/{len(misc_map)} shared models (aerial, pickups, weapons)")
+    fx_ok = 0
+    for rel_fx, dst_fx in (("gfx/Fxpage1.BMP", "FXPAGE1.R2T"), ("gfx/Fxpage2.BMP", "FXPAGE2.R2T")):
+        fsrc = resolve_rel_ci(assets_root, rel_fx)
+        if fsrc and fsrc.stat().st_size > 54:
+            queue_tex(tex_jobs, cache_dir, fsrc, dst / dst_fx, max_dim=256, use_colorkey=True)
+            fx_ok += 1
+    print(f"[MISC] Staged {ok}/{len(misc_map)} shared models + {fx_ok}/2 FX pages (Fxpage1/2)")
     return ok
 
 
@@ -428,15 +437,16 @@ def main() -> int:
     sys_cnf = f"BOOT2 = cdrom0:\\{args.elf_name};1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"
     (iso_root / "SYSTEM.CNF").write_bytes(sys_cnf.encode("ascii"))
 
-    # Stage shared models (aerial whip/tip, pickups, firework, water balloon, star)
-    stage_misc_models(assets_root, iso_root)
+    tex_jobs: list = []
+
+    # Stage shared models (aerial whip/tip, pickups, all weapons) + Fxpage1/2 HUD/FX atlases
+    stage_misc_models(assets_root, iso_root, cache_dir, tex_jobs)
 
     track_list = discover_all_tracks(assets_root) if args.tracks.strip().lower() == "all" \
         else [x.strip() for x in args.tracks.split(",") if x.strip()]
     car_list = discover_all_cars(assets_root) if args.cars.strip().lower() == "all" \
         else [x.strip() for x in args.cars.split(",") if x.strip()]
 
-    tex_jobs: list = []
     used_track_ids: set[str] = set()
     manifest_lines = ["# RE-VOLT PS2 ENGINE ASSET MANIFEST v3"]
 

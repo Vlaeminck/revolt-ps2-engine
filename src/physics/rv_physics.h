@@ -68,9 +68,15 @@ typedef struct {
     /* Animated manual flip (Triangle), power-up timers & visual sub-parts */
     float     flip_anim_timer;   /* >0 while executing physics-driven roll-righting hop */
     float     flip_anim_dir;     /* +1 or -1 roll direction */
-    float     turbo_timer;       /* >0 Battery Turbo active */
+    float     turbo_timer;       /* >0 Battery Turbo active (orange 3D body aura + speed + zap immune!) */
     float     oil_spin_timer;    /* >0 Oil Slick spinout active */
-    float     shield_timer;      /* >0 Star Shield invulnerability active */
+    float     shield_timer;      /* >0 brief invulnerability / legacy shield */
+    float     electro_timer;     /* >0 Electro Pulse active (10s blue 3D body aura, zaps nearby cars!) */
+    float     zapped_timer;      /* >0 Power cut / stalled by Electro Pulse or Global Star (3s) */
+    float     water_slow_timer;  /* >0 Drenched by Water Balloon (reduced grip & top speed) */
+    float     bomb_timer;        /* >0 Active Hot-Potato Bomb countdown (10s -> explodes at 0!) */
+    float     bomb_grace_timer;  /* >0 Brief immunity after passing bomb so victim can't instant-return */
+    float     star_flash_timer;  /* >0 Golden aura burst when firing Global Star */
     float     spinner_angle;     /* radians for SPINNER (Sarge radar, Clockwork key) */
 
     /* Flexible RC whip antenna pendulum-spring state (chassis local XZ deflection) */
@@ -138,5 +144,12 @@ void rv_chase_cam_update(rv_chase_cam_t *cam,
                          float dt);
 
 const char *rv_material_name(uint32_t mat);
+
+/* Fast spatial-grid sphere collision test against track .ncp (for projectiles, balls & shockwaves) */
+bool rv_ncp_sphere_query(const rv_ncp_t *ncp,
+                         rv_vec3_t pos,
+                         float radius,
+                         rv_vec3_t *out_normal,
+                         float *out_pen);
 
 #endif /* RV_PHYSICS_H */

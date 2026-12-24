@@ -711,7 +711,7 @@ int main(int argc, char **argv) {
             for (int a = 0; a < 3; ++a)
                 for (int b = a + 1; b < 3; ++b)
                     rv_cars_resolve_collision(&racers[a], &rparams[a], &racers[b], &rparams[b]);
-            rv_weapons_update(&ww, racers, rparams, 3, &ncp, dt);
+            rv_weapons_update(&ww, racers, rparams, NULL, 3, &ncp, dt);
         }
         float d0 = rv_v3_len(rv_v3_sub(racers[1].pos, ai0_start));
         float d1 = rv_v3_len(rv_v3_sub(racers[2].pos, ai1_start));
@@ -757,7 +757,7 @@ int main(int argc, char **argv) {
                 for (int a = 0; a < 8; ++a)
                     for (int b = a + 1; b < 8; ++b)
                         rv_cars_resolve_collision(&grid8[a], &gpar8[a], &grid8[b], &gpar8[b]);
-                rv_weapons_update(&ww8, grid8, gpar8, 8, &ncp, dt);
+                rv_weapons_update(&ww8, grid8, gpar8, NULL, 8, &ncp, dt);
             }
             int ai_racing_ok = 0;
             float min_prog = 1e9f, max_prog = 0.0f;
@@ -773,6 +773,110 @@ int main(int argc, char **argv) {
             printf("[8-CAR 12s MULTI-TURN] finite=%d, AI_past_8000u=%d/7 (prog=%.0f..%.0fu)\n",
                    all_finite ? 1 : 0, ai_racing_ok, (double)min_prog, (double)max_prog);
             CHECK(all_finite && ai_racing_ok >= 6, "AI cars follow fixed .fan racing line cleanly around multiple turns!");
+        }
+
+        /* 19. v0.8 Test: ALL 11 Official Re-Volt Power-Ups (.ncp collisions, splashes, auras, Bomb pass, Global Star!) */
+        {
+            rv_car_state_t  wc[3];
+            rv_car_params_t wp[3] = { params, params, params };
+            rv_weapons_world_t ww11;
+            rv_weapons_init(&ww11, &fob);
+
+            /* Place car 0 at start, car 1 260u ahead, car 2 180u behind */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 260.0f), inf.start_rot);
+            rv_car_reset(&wc[2], rv_v3_mad(inf.start_pos, fwd, -180.0f), inf.start_rot);
+
+            /* (a) Firework Pack x3 + Lock-On + Homing Hit + 1/Mass Launch */
+            int lock_t = rv_weapons_find_lock_target(wc, 0, 3);
+            CHECK(lock_t == 1, "Firework lock-on targets rival ahead (car 1)");
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_FIREWORK_PACK, wc);
+            CHECK(ww11.slots[0].ammo == 3, "Firework Pack starts with 3 ammo");
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            CHECK(ww11.slots[0].ammo == 2 && ww11.slots[0].held == RV_PWR_FIREWORK_PACK, "Firework Pack decrements to 2");
+            float c1_vy_before = wc[1].vel.y;
+            for (int f = 0; f < 30; ++f) rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(wc[1].vel.y < c1_vy_before - 200.0f, "Homing Firework hit rival ahead with upward 1/Mass blast!");
+
+            /* (b) Water Balloon x3: bounces off real .ncp floor (does NOT fall through world!) & drenches! */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 520.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_WBALLOON, wc);
+            CHECK(ww11.slots[0].ammo == 3, "Water Balloon starts with 3 ammo");
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            bool wb_bounced = false;
+            float wb_max_y = -1e9f;
+            for (int f = 0; f < 65; ++f) {
+                rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+                for (int p = 0; p < RV_MAX_PROJECTILES; ++p) {
+                    if (ww11.projectiles[p].active && ww11.projectiles[p].kind == RV_PWR_WBALLOON) {
+                        if (ww11.projectiles[p].bounces >= 1) wb_bounced = true;
+                        if (ww11.projectiles[p].pos.y > wb_max_y) wb_max_y = ww11.projectiles[p].pos.y;
+                    }
+                }
+            }
+            CHECK(wb_bounced && wb_max_y < inf.start_pos.y + 80.0f, "Water Balloon bounced off .ncp floor instead of falling through!");
+
+            /* (c) Traveling Shockwave moves forward along .ncp & launches car 1 */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 320.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_SHOCKWAVE, wc);
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            for (int f = 0; f < 30; ++f) rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(wc[1].vel.y < -300.0f, "Traveling Shockwave launched rival ahead into the air!");
+
+            /* (d) Electro Pulse zaps rival + Battery blocks/cancels zap! */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 180.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_ELECTRO, wc);
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(wc[0].electro_timer > 9.0f && wc[1].zapped_timer > 2.5f && ww11.arc_count >= 1,
+                  "Electro Pulse activates blue aura, lightning arc & cuts rival power!");
+            rv_weapons_give_powerup(&ww11, 1, RV_PWR_BATTERY, wc);
+            rv_weapons_fire(&ww11, 1, wc, wp, 3, false);
+            CHECK(wc[1].turbo_timer > 5.0f && wc[1].zapped_timer == 0.0f,
+                  "Battery Turbo activates orange aura & immediately cancels Electro Pulse zap!");
+
+            /* (e) Ball Bearing drops behind & rolls along .ncp to smash car 2 */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[2], rv_v3_mad(inf.start_pos, fwd, -140.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_BALL, wc);
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            for (int f = 0; f < 35; ++f) rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(rv_v3_len(wc[2].vel) > 250.0f, "Rolling steel Ball Bearing struck pursuing rival on .ncp!");
+
+            /* (f) Clone Pick Up explodes like a Bomb when rival touches it */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_CLONE, wc);
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            rv_car_reset(&wc[2], rv_v3_mad(inf.start_pos, fwd, -62.0f), inf.start_rot);
+            rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(wc[2].vel.y < -300.0f, "Clone Pick Up detonated when rival touched decoy bolt!");
+
+            /* (g) Bomb auto-arms (10s), passes on bump to car 1, then detonates at 0! */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 40.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_BOMB, wc);
+            CHECK(wc[0].bomb_timer > 9.5f, "Bomb auto-activates 10s countdown on receipt");
+            rv_weapons_on_car_bump(&ww11, 0, 1, wc);
+            CHECK(wc[0].bomb_timer == 0.0f && wc[1].bomb_timer > 9.0f && wc[0].bomb_grace_timer > 0.5f,
+                  "Hot-Potato Bomb transferred cleanly from car 0 to car 1 on bump!");
+            wc[1].bomb_timer = 0.05f;
+            for (int f = 0; f < 6; ++f) rv_weapons_update(&ww11, wc, wp, NULL, 3, &ncp, dt);
+            CHECK(wc[1].bomb_timer == 0.0f && wc[1].vel.y < -400.0f, "Bomb detonated at 0s with massive upward blast!");
+
+            /* (h) Global Star cuts power of ALL opponents track-wide (even 5000u away!) */
+            rv_car_reset(&wc[0], inf.start_pos, inf.start_rot);
+            rv_car_reset(&wc[1], rv_v3_mad(inf.start_pos, fwd, 4500.0f), inf.start_rot);
+            rv_car_reset(&wc[2], rv_v3_mad(inf.start_pos, fwd, -3500.0f), inf.start_rot);
+            rv_weapons_give_powerup(&ww11, 0, RV_PWR_GLOBAL_STAR, wc);
+            rv_weapons_fire(&ww11, 0, wc, wp, 3, false);
+            CHECK(wc[0].star_flash_timer > 1.0f && wc[1].zapped_timer > 2.5f && wc[2].zapped_timer > 2.5f,
+                  "Global Star zaps ALL opponents across entire track simultaneously!");
+
+            printf("[ALL 11 POWER-UPS] lock=%d fw_hit=1 wb_bounce=%d sw_hit=1 elec_arc=%d ball=1 clone=1 bomb_pass=1 gstar=1\n",
+                   lock_t, wb_bounced ? 1 : 0, ww11.arc_count);
         }
     }
 

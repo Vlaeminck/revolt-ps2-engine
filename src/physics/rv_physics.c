@@ -596,9 +596,13 @@ static void car_substep_6dof(rv_car_state_t *car,
     /* Per-car authentic rigid-body parameters from parameters.txt */
     float mass          = RV_CLAMP(params->mass, 0.70f, 4.50f);
     float inv_mass      = 1.0f / mass;
+    float water_spd_mul = (car->water_slow_timer > 0.0f) ? 0.62f : 1.0f;
     float turbo_spd_mul = (car->turbo_timer > 0.0f) ? 1.38f : ((car->shield_timer > 0.0f) ? 1.12f : 1.0f);
-    float turbo_acc_mul = (car->turbo_timer > 0.0f) ? 1.52f : ((car->shield_timer > 0.0f) ? 1.15f : 1.0f);
-    float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f) * turbo_spd_mul;
+    float turbo_acc_mul = (car->turbo_timer > 0.0f) ? 1.55f : ((car->shield_timer > 0.0f) ? 1.15f : 1.0f);
+    if (car->zapped_timer > 0.0f && car->turbo_timer <= 0.0f) {
+        turbo_acc_mul = 0.0f; /* Electro Pulse / Global Star cuts engine power! */
+    }
+    float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f) * turbo_spd_mul * water_spd_mul;
     float max_rev_speed = max_fwd_speed * 0.38f;
     /* Clamp special bonus cars (Panga, Probe UFO, Clockwork have Acc=50.0 in parameters.txt) */
     float acc_stat      = RV_CLAMP((params->acc > 0.5f) ? params->acc : 5.5f, 2.5f, 12.5f);
@@ -850,6 +854,16 @@ static void car_substep_6dof(rv_car_state_t *car,
 
             float grip_mul = 1.0f, drag_mul = 1.0f;
             material_traction(w_mat[w], &grip_mul, &drag_mul);
+            if (car->turbo_timer > 0.0f) {
+                grip_mul *= 1.18f; /* Battery Turbo gives crisp boosted traction! */
+            }
+            if (car->water_slow_timer > 0.0f) {
+                grip_mul *= 0.42f; /* Water Balloon drench reduces grip & adds drag */
+                drag_mul *= 1.85f;
+            }
+            if (car->zapped_timer > 0.0f && car->turbo_timer <= 0.0f) {
+                drag_mul *= 2.40f; /* Short-circuited motor coasts down rapidly */
+            }
             if (car->oil_spin_timer > 0.0f && car->shield_timer <= 0.0f) {
                 grip_mul *= 0.15f; /* Oil slick kills tire lateral bite! */
             }
@@ -1099,10 +1113,11 @@ void rv_car_step(rv_car_state_t *car,
         }
     }
 
-    /* Tick active power-up timers */
+    /* Tick active power-up timers (Note: bomb_timer is ticked in rv_weapons_update so detonation fires!) */
     if (car->turbo_timer > 0.0f) {
         car->turbo_timer -= dt;
         if (car->turbo_timer < 0.0f) car->turbo_timer = 0.0f;
+        car->zapped_timer = 0.0f; /* Battery cancels & blocks Electro Pulse / Global Star! */
     }
     if (car->oil_spin_timer > 0.0f) {
         car->oil_spin_timer -= dt;
@@ -1111,6 +1126,26 @@ void rv_car_step(rv_car_state_t *car,
     if (car->shield_timer > 0.0f) {
         car->shield_timer -= dt;
         if (car->shield_timer < 0.0f) car->shield_timer = 0.0f;
+    }
+    if (car->electro_timer > 0.0f) {
+        car->electro_timer -= dt;
+        if (car->electro_timer < 0.0f) car->electro_timer = 0.0f;
+    }
+    if (car->zapped_timer > 0.0f) {
+        car->zapped_timer -= dt;
+        if (car->zapped_timer < 0.0f) car->zapped_timer = 0.0f;
+    }
+    if (car->water_slow_timer > 0.0f) {
+        car->water_slow_timer -= dt;
+        if (car->water_slow_timer < 0.0f) car->water_slow_timer = 0.0f;
+    }
+    if (car->bomb_grace_timer > 0.0f) {
+        car->bomb_grace_timer -= dt;
+        if (car->bomb_grace_timer < 0.0f) car->bomb_grace_timer = 0.0f;
+    }
+    if (car->star_flash_timer > 0.0f) {
+        car->star_flash_timer -= dt;
+        if (car->star_flash_timer < 0.0f) car->star_flash_timer = 0.0f;
     }
 
     rv_nearby_insts_t nearby;
@@ -1412,6 +1447,81 @@ static bool point_blocked_by_wall(const rv_ncp_t *ncp, rv_vec3_t pt, float r) {
         }
     }
     return false;
+}
+
+/* Fast spatial-grid sphere collision query against track .ncp (for projectiles, balls & shockwaves) */
+bool rv_ncp_sphere_query(const rv_ncp_t *ncp,
+                         rv_vec3_t pos,
+                         float radius,
+                         rv_vec3_t *out_normal,
+                         float *out_pen) {
+    if (!ncp || !ncp->polys || ncp->poly_count == 0) return false;
+
+    bool hit = false;
+    float best_pen = 0.0f;
+    rv_vec3_t best_n = rv_v3(0.0f, -1.0f, 0.0f);
+
+    if (ncp->has_grid && ncp->cells) {
+        int gx0 = (int)floorf((pos.x - radius - ncp->grid_x_start) / ncp->grid_cell_size);
+        int gx1 = (int)floorf((pos.x + radius - ncp->grid_x_start) / ncp->grid_cell_size);
+        int gz0 = (int)floorf((pos.z - radius - ncp->grid_z_start) / ncp->grid_cell_size);
+        int gz1 = (int)floorf((pos.z + radius - ncp->grid_z_start) / ncp->grid_cell_size);
+        gx0 = RV_CLAMP(gx0, 0, ncp->grid_x_size - 1);
+        gx1 = RV_CLAMP(gx1, 0, ncp->grid_x_size - 1);
+        gz0 = RV_CLAMP(gz0, 0, ncp->grid_z_size - 1);
+        gz1 = RV_CLAMP(gz1, 0, ncp->grid_z_size - 1);
+
+        for (int gz = gz0; gz <= gz1; ++gz) {
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                const rv_ncp_cell_t *cell = &ncp->cells[gz * ncp->grid_x_size + gx];
+                for (uint32_t k = 0; k < cell->count; ++k) {
+                    uint32_t idx = cell->indices[k];
+                    if (idx >= ncp->poly_count) continue;
+                    const rv_ncp_poly_t *p = &ncp->polys[idx];
+                    if (p->type & (RV_NCP_CAMERA_ONLY | RV_NCP_OBJECT_ONLY)) continue;
+                    if (pos.x + radius < p->bbox[0] || pos.x - radius > p->bbox[1] ||
+                        pos.y + radius < p->bbox[2] || pos.y - radius > p->bbox[3] ||
+                        pos.z + radius < p->bbox[4] || pos.z - radius > p->bbox[5]) {
+                        continue;
+                    }
+                    const rv_plane_t *f = &p->planes[0];
+                    float sd = f->nx * pos.x + f->ny * pos.y + f->nz * pos.z + f->d;
+                    /* Front side penetration: sd in [-radius*0.8, +radius] where plane normal points OUT */
+                    if (sd >= radius || sd <= -radius * 1.15f) continue;
+                    rv_vec3_t proj = rv_v3(pos.x - f->nx * sd, pos.y - f->ny * sd, pos.z - f->nz * sd);
+                    if (!point_inside_ncp_edges(p, proj, radius * 0.55f)) continue;
+                    float pen = radius - sd;
+                    if (pen > best_pen) {
+                        best_pen = pen;
+                        best_n   = rv_v3(f->nx, f->ny, f->nz);
+                        hit      = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint16_t idx = 0; idx < ncp->poly_count; ++idx) {
+            const rv_ncp_poly_t *p = &ncp->polys[idx];
+            if (p->type & (RV_NCP_CAMERA_ONLY | RV_NCP_OBJECT_ONLY)) continue;
+            const rv_plane_t *f = &p->planes[0];
+            float sd = f->nx * pos.x + f->ny * pos.y + f->nz * pos.z + f->d;
+            if (sd >= radius || sd <= -radius * 1.15f) continue;
+            rv_vec3_t proj = rv_v3(pos.x - f->nx * sd, pos.y - f->ny * sd, pos.z - f->nz * sd);
+            if (!point_inside_ncp_edges(p, proj, radius * 0.55f)) continue;
+            float pen = radius - sd;
+            if (pen > best_pen) {
+                best_pen = pen;
+                best_n   = rv_v3(f->nx, f->ny, f->nz);
+                hit      = true;
+            }
+        }
+    }
+
+    if (hit) {
+        if (out_normal) *out_normal = best_n;
+        if (out_pen)    *out_pen    = best_pen;
+    }
+    return hit;
 }
 
 void rv_chase_cam_update(rv_chase_cam_t *cam,

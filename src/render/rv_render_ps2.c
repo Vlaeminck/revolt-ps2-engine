@@ -409,11 +409,13 @@ static uint8_t compute_outcode(rv_vec3_t vp, float gx, float gy) {
     return oc;
 }
 
-static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int forced_tpage) {
+static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int forced_tpage,
+                                 float r_mul, float g_mul, float b_mul) {
     if (!mesh || mesh->poly_count <= 0 || mesh->vert_count <= 0) return;
 
     const float gx = g_tan_hx * 1.25f;
     const float gy = g_tan_hy * 1.25f;
+    const bool  has_tint = (fabsf(r_mul - 1.0f) > 0.01f || fabsf(g_mul - 1.0f) > 0.01f || fabsf(b_mul - 1.0f) > 0.01f);
 
     /* Transform mesh vertices & precompute 6-bit frustum outcodes ONCE per mesh! */
     rv_vec3_t vbuf[512];
@@ -511,9 +513,17 @@ static void render_mesh_internal(const rv_mesh_t *mesh, const rv_mat4_t *mv, int
             poly_in[k].z = vps[k].z;
             poly_in[k].u = poly->u[k];
             poly_in[k].v = poly->v[k];
-            poly_in[k].r = (float)(col & 0xFFu);
-            poly_in[k].g = (float)((col >> 8) & 0xFFu);
-            poly_in[k].b = (float)((col >> 16) & 0xFFu);
+            float cr = (float)(col & 0xFFu);
+            float cg = (float)((col >> 8) & 0xFFu);
+            float cb = (float)((col >> 16) & 0xFFu);
+            if (has_tint) {
+                cr = RV_CLAMP(cr * r_mul, 0.0f, 255.0f);
+                cg = RV_CLAMP(cg * g_mul, 0.0f, 255.0f);
+                cb = RV_CLAMP(cb * b_mul, 0.0f, 255.0f);
+            }
+            poly_in[k].r = cr;
+            poly_in[k].g = cg;
+            poly_in[k].b = cb;
             poly_in[k].a = (float)((col >> 24) & 0xFFu);
             poly_in[k].fog = compute_fog_factor(vps[k].z);
         }
@@ -676,7 +686,7 @@ void rv_render_world(const rv_world_t *world) {
                     continue;
                 }
                 g_stats.meshes_visible++;
-                render_mesh_internal(mesh, &g_view, -1);
+                render_mesh_internal(mesh, &g_view, -1, 1.0f, 1.0f, 1.0f);
             }
         }
         return;
@@ -690,7 +700,7 @@ void rv_render_world(const rv_world_t *world) {
             continue;
         }
         g_stats.meshes_visible++;
-        render_mesh_internal(mesh, &g_view, -1);
+        render_mesh_internal(mesh, &g_view, -1, 1.0f, 1.0f, 1.0f);
     }
 }
 
@@ -698,7 +708,250 @@ void rv_render_mesh_transformed(const rv_mesh_t *mesh, const rv_mat4_t *model_mt
     if (!mesh || !model_mtx) return;
     rv_mat4_t mv;
     rv_mat4_mul(&mv, &g_view, model_mtx);
-    render_mesh_internal(mesh, &mv, forced_tpage);
+    render_mesh_internal(mesh, &mv, forced_tpage, 1.0f, 1.0f, 1.0f);
+}
+
+void rv_render_mesh_tinted(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx, int forced_tpage,
+                           float r_mul, float g_mul, float b_mul) {
+    if (!mesh || !model_mtx) return;
+    rv_mat4_t mv;
+    rv_mat4_mul(&mv, &g_view, model_mtx);
+    render_mesh_internal(mesh, &mv, forced_tpage, r_mul, g_mul, b_mul);
+}
+
+/* Render a glowing translucent 3D energy aura wrapping a car's exact body mesh!
+ * Inflates each vertex along its surface normal (with Fresnel-like silhouette boost)
+ * and renders in GS hardware additive blend (Cs*As + Cd) so Battery (orange),
+ * Electro Pulse (electric blue), Bomb (red pulse), and Global Star (gold) hug the car! */
+void rv_render_mesh_aura(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx,
+                         float inflate, uint32_t rgba_inner, uint32_t rgba_outer,
+                         float pulse_phase) {
+    if (!mesh || !model_mtx || mesh->poly_count <= 0 || mesh->vert_count <= 0) return;
+    if (mesh->vert_count > 512) return;
+
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (!gs) return;
+
+    rv_render_flush();
+
+    rv_mat4_t mv;
+    rv_mat4_mul(&mv, &g_view, model_mtx);
+
+    rv_vec3_t vbuf[512];
+    float     rim[512];
+    uint8_t   ocbuf[512];
+    const float gx = g_tan_hx * 1.25f;
+    const float gy = g_tan_hy * 1.25f;
+
+    for (int i = 0; i < mesh->vert_count; ++i) {
+        rv_vec3_t n = mesh->verts[i].normal;
+        float nl2 = rv_v3_len_sq(n);
+        if (nl2 < 1e-4f) {
+            n = rv_v3_sub(mesh->verts[i].pos, mesh->bound_center);
+            nl2 = rv_v3_len_sq(n);
+            n = (nl2 > 1e-4f) ? rv_v3_scale(n, 1.0f / sqrtf(nl2)) : rv_v3(0.0f, -1.0f, 0.0f);
+        } else {
+            n = rv_v3_scale(n, 1.0f / sqrtf(nl2));
+        }
+        float wave = 1.0f + 0.24f * sinf(pulse_phase + mesh->verts[i].pos.z * 0.11f + mesh->verts[i].pos.x * 0.08f);
+        rv_vec3_t inflated = rv_v3_mad(mesh->verts[i].pos, n, inflate * wave);
+        vbuf[i]  = rv_mat4_mul_point(&mv, inflated);
+        ocbuf[i] = compute_outcode(vbuf[i], gx, gy);
+
+        /* View-space normal Z gives cheap Fresnel silhouette rim factor [0..1] */
+        float vnz = mv.m[2][0] * n.x + mv.m[2][1] * n.y + mv.m[2][2] * n.z;
+        float r_f = 1.0f - RV_CLAMP(fabsf(vnz), 0.0f, 1.0f);
+        rim[i] = r_f * r_f;
+    }
+
+    float r0 = (float)(rgba_inner & 0xFFu), g0 = (float)((rgba_inner >> 8) & 0xFFu),
+          b0 = (float)((rgba_inner >> 16) & 0xFFu), a0 = (float)((rgba_inner >> 24) & 0xFFu);
+    float r1 = (float)(rgba_outer & 0xFFu), g1 = (float)((rgba_outer >> 8) & 0xFFu),
+          b1 = (float)((rgba_outer >> 16) & 0xFFu), a1 = (float)((rgba_outer >> 24) & 0xFFu);
+
+    /* Enable GS additive glow (Cs*As + Cd) */
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 2, 0, 1, 0), 0);
+
+    rv_clip_vtx_t poly_in[4];
+    rv_clip_vtx_t poly_out[12];
+    for (int p = 0; p < mesh->poly_count; ++p) {
+        const rv_poly_t *poly = &mesh->polys[p];
+        int vc = (poly->type & RV_POLY_QUAD) ? 4 : 3;
+        uint16_t i0 = poly->vi[0], i1 = poly->vi[1], i2 = poly->vi[2];
+        if (i0 >= (uint16_t)mesh->vert_count || i1 >= (uint16_t)mesh->vert_count || i2 >= (uint16_t)mesh->vert_count) continue;
+        uint8_t oc_and = (uint8_t)(ocbuf[i0] & ocbuf[i1] & ocbuf[i2]);
+        uint8_t oc_or  = (uint8_t)(ocbuf[i0] | ocbuf[i1] | ocbuf[i2]);
+        uint16_t vis_idx[4] = { i0, i1, i2, i0 };
+        if (vc == 4) {
+            uint16_t i3 = poly->vi[3];
+            if (i3 >= (uint16_t)mesh->vert_count) continue;
+            oc_and &= ocbuf[i3];
+            oc_or  |= ocbuf[i3];
+            vis_idx[3] = i3;
+        }
+        if (oc_and != 0) continue;
+
+        /* Only front-facing inflated shell tris to keep additive fill smooth & crisp */
+        rv_vec3_t vp0 = vbuf[i0], vp1 = vbuf[i1], vp2 = vbuf[i2];
+        float e1x = vp1.x - vp0.x, e1y = vp1.y - vp0.y, e1z = vp1.z - vp0.z;
+        float e2x = vp2.x - vp0.x, e2y = vp2.y - vp0.y, e2z = vp2.z - vp0.z;
+        float nx  = e1y * e2z - e1z * e2y;
+        float ny  = e1z * e2x - e1x * e2z;
+        float nz  = e1x * e2y - e1y * e2x;
+        if (vp0.x * nx + vp0.y * ny + vp0.z * nz <= 0.0f) continue;
+
+        for (int k = 0; k < vc; ++k) {
+            uint16_t vi = vis_idx[k];
+            float t = rim[vi];
+            poly_in[k].x = vbuf[vi].x;
+            poly_in[k].y = vbuf[vi].y;
+            poly_in[k].z = vbuf[vi].z;
+            poly_in[k].u = 0.0f;
+            poly_in[k].v = 0.0f;
+            poly_in[k].r = r0 + (r1 - r0) * t;
+            poly_in[k].g = g0 + (g1 - g0) * t;
+            poly_in[k].b = b0 + (b1 - b0) * t;
+            poly_in[k].a = a0 + (a1 - a0) * t;
+            poly_in[k].fog = compute_fog_factor(vbuf[vi].z);
+        }
+        if ((oc_or & (uint8_t)~2u) == 0) {
+            emit_projected_tri_bias(&poly_in[0], &poly_in[1], &poly_in[2], RV_TPAGE_UNTEXTURED, true, 1200);
+            if (vc == 4) {
+                emit_projected_tri_bias(&poly_in[0], &poly_in[2], &poly_in[3], RV_TPAGE_UNTEXTURED, true, 1200);
+            }
+        } else {
+            int out_n = clip_poly_frustum(poly_in, vc, poly_out);
+            for (int k = 1; k + 1 < out_n; ++k) {
+                emit_projected_tri_bias(&poly_out[0], &poly_out[k], &poly_out[k + 1], RV_TPAGE_UNTEXTURED, true, 1200);
+            }
+        }
+    }
+
+    /* Restore standard alpha blend */
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+}
+
+void rv_render_billboard_fx(rv_vec3_t world_pos, float half_size, int logical_id,
+                            float u0, float v0, float u1, float v1,
+                            uint32_t rgba, bool additive) {
+    rv_vec3_t vc = rv_mat4_mul_point(&g_view, world_pos);
+    if (vc.z < g_z_near + 4.0f || vc.z > g_z_far) return;
+
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (!gs) return;
+
+    rv_render_flush();
+    if (additive) {
+        gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 2, 0, 1, 0), 0);
+    }
+
+    float cr = (float)(rgba & 0xFFu);
+    float cg = (float)((rgba >> 8) & 0xFFu);
+    float cb = (float)((rgba >> 16) & 0xFFu);
+    float ca = (float)((rgba >> 24) & 0xFFu);
+    float fg = compute_fog_factor(vc.z);
+
+    /* Camera-aligned quad in view space */
+    rv_clip_vtx_t pin[4], pout[12];
+    const float ox[4] = { -half_size,  half_size,  half_size, -half_size };
+    const float oy[4] = { -half_size, -half_size,  half_size,  half_size };
+    const float us[4] = { u0, u1, u1, u0 };
+    const float vs[4] = { v0, v0, v1, v1 };
+    for (int k = 0; k < 4; ++k) {
+        pin[k].x = vc.x + ox[k];
+        pin[k].y = vc.y + oy[k];
+        pin[k].z = vc.z;
+        pin[k].u = us[k];
+        pin[k].v = vs[k];
+        pin[k].r = cr; pin[k].g = cg; pin[k].b = cb; pin[k].a = ca;
+        pin[k].fog = fg;
+    }
+    int tpage = (logical_id >= 0 && rv_vram_slot_valid(logical_id)) ? logical_id : RV_TPAGE_UNTEXTURED;
+    int on = clip_poly_frustum(pin, 4, pout);
+    for (int k = 1; k + 1 < on; ++k) {
+        emit_projected_tri_bias(&pout[0], &pout[k], &pout[k + 1], tpage, true, 1800);
+    }
+    rv_render_flush();
+    if (additive) {
+        gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+    }
+}
+
+void rv_render_bolt_3d(rv_vec3_t a, rv_vec3_t b, float width, uint32_t rgba, uint32_t seed) {
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (!gs) return;
+
+    rv_render_flush();
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 2, 0, 1, 0), 0);
+
+    rv_vec3_t pts[6];
+    pts[0] = a;
+    pts[5] = b;
+    uint32_t s = seed * 1664525u + 1013904223u;
+    for (int i = 1; i < 5; ++i) {
+        float t = (float)i * 0.2f;
+        rv_vec3_t p = rv_v3_lerp(a, b, t);
+        s = s * 1664525u + 1013904223u;
+        float jx = (((float)((s >> 16) & 0xFFu) / 127.5f) - 1.0f) * 22.0f;
+        s = s * 1664525u + 1013904223u;
+        float jy = (((float)((s >> 16) & 0xFFu) / 127.5f) - 1.0f) * 18.0f;
+        s = s * 1664525u + 1013904223u;
+        float jz = (((float)((s >> 16) & 0xFFu) / 127.5f) - 1.0f) * 22.0f;
+        pts[i] = rv_v3(p.x + jx, p.y + jy - 8.0f, p.z + jz);
+    }
+
+    rv_vec3_t up = rv_v3(0.0f, width, 0.0f);
+    for (int i = 0; i < 5; ++i) {
+        rv_vec3_t p0 = pts[i], p1 = pts[i + 1];
+        rv_render_quad_3d_flat(
+            rv_v3_sub(p0, up), rv_v3_sub(p1, up),
+            rv_v3_add(p1, up), rv_v3_add(p0, up),
+            rgba
+        );
+        rv_vec3_t side = rv_v3(width, 0.0f, 0.0f);
+        rv_render_quad_3d_flat(
+            rv_v3_sub(p0, side), rv_v3_sub(p1, side),
+            rv_v3_add(p1, side), rv_v3_add(p0, side),
+            rgba
+        );
+    }
+
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+}
+
+bool rv_render_project_point(rv_vec3_t world_pos, float *out_sx, float *out_sy) {
+    rv_vec3_t vp = rv_mat4_mul_point(&g_view, world_pos);
+    if (vp.z <= g_z_near + 8.0f || vp.z > g_z_far) return false;
+    float q  = 1.0f / vp.z;
+    float sx = g_half_w + vp.x * g_proj_x * q;
+    float sy = g_half_h + vp.y * g_proj_y * q;
+    if (sx < 8.0f || sx > 632.0f || sy < 8.0f || sy > 440.0f) return false;
+    if (out_sx) *out_sx = sx;
+    if (out_sy) *out_sy = sy;
+    return true;
+}
+
+void rv_render_hud_sprite(int logical_id, float x, float y, float w, float h,
+                          float u0_px, float v0_px, float u1_px, float v1_px,
+                          uint32_t rgba, bool additive) {
+    GSGLOBAL *gs = ps2_get_gs_global();
+    if (!gs) return;
+    GSTEXTURE *tex = rv_vram_acquire_gs_tex(logical_id);
+    if (!tex) return;
+
+    gsKit_set_test(gs, GS_ZTEST_OFF);
+    if (additive) {
+        gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 2, 0, 1, 0), 0);
+    }
+    uint8_t r = (uint8_t)RV_CLAMP((int)((rgba & 0xFFu) * 0.5f), 0, 128);
+    uint8_t g = (uint8_t)RV_CLAMP((int)(((rgba >> 8) & 0xFFu) * 0.5f), 0, 128);
+    uint8_t b = (uint8_t)RV_CLAMP((int)(((rgba >> 16) & 0xFFu) * 0.5f), 0, 128);
+    uint8_t a = (uint8_t)RV_CLAMP((int)(((rgba >> 24) & 0xFFu) * 0.5f), 0, 128);
+    u64 col = GS_SETREG_RGBAQ(r, g, b, a, 0);
+    gsKit_prim_sprite_texture(gs, tex, x, y, u0_px, v0_px, x + w, y + h, u1_px, v1_px, 0, col);
+    if (additive) {
+        gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+    }
 }
 
 void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t p3, uint32_t rgba) {

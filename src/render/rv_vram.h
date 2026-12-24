@@ -28,9 +28,11 @@
 #define RV_TPAGE_SKY_BT     15
 #define RV_TPAGE_CAR_BASE   16
 #define RV_TPAGE_CAR        16 /* Alias for Player car (racer 0) */
+#define RV_TPAGE_FX1        24 /* gfx/Fxpage1.BMP (explosions, lock-on reticle, shockwave orb) */
+#define RV_TPAGE_FX2        25 /* gfx/Fxpage2.BMP (official HUD pickup frame + all 11 icons!) */
 
-#define RV_VRAM_POOL_256    20 /* 20x65KB = 1300KB -> 10 track + 8 cars = 0 thrashing! */
-#define RV_VRAM_POOL_128    4  /*  4x17KB =   68KB -> total GS VRAM = 3608/4096KB (488KB FREE!) */
+#define RV_VRAM_POOL_256    22 /* 22x65KB = 1430KB -> 10 track + 8 cars + 2 FX = 0 thrashing! */
+#define RV_VRAM_POOL_128    4  /*  4x17KB =   68KB -> total GS VRAM = 3738/4096KB (358KB FREE!) */
 
 typedef struct {
     uint32_t pool_slots_256;
