@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
         if (strcmp(it->name, "RAMP3") == 0 && ramp3_inst_idx < 0) ramp3_inst_idx = (int)i;
         if (strcmp(it->name, "BMW") == 0 && bmw_inst_idx < 0) bmw_inst_idx = (int)i;
     }
-    rv_inst_colliders_t inst_cols = { &fin, inst_ncps, inst_ncp_count };
+    rv_inst_colliders_t inst_cols = { &fin, inst_ncps, inst_ncp_count, NULL, 0 };
     CHECK(inst_ncp_count >= 5, "loaded nhood1 prop .ncp colliders");
     CHECK(ramp1_inst_idx >= 0 && fin.items[ramp1_inst_idx].ncp_idx >= 0, "RAMP1 has solid .ncp");
     CHECK(ramp3_inst_idx >= 0 && fin.items[ramp3_inst_idx].ncp_idx >= 0, "RAMP3 has solid .ncp");
@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
             rv_car_step(&c_rc,     &params,        &ncp, &inst_cols, &in, dt);
             rv_car_step(&c_cougar, &cougar_params, &ncp, &inst_cols, &in, dt);
             rv_car_step(&c_mouse,  &mouse_params,  &ncp, &inst_cols, &in, dt);
-            if (f == 46) {
+            if (f == 28) {
                 rc_1s     = c_rc.speed_mph;
                 cougar_1s = c_cougar.speed_mph;
                 mouse_1s  = c_mouse.speed_mph;
@@ -365,10 +365,10 @@ int main(int argc, char **argv) {
             rv_car_step(&c_mouse, &mouse_params, &ncp, &inst_cols, &in, dt);
         }
         float sy = sinf(c_rc.yaw), cy = cosf(c_rc.yaw);
-        c_rc.vel    = rv_v3(sy * 1176.0f, 0.0f, cy * 1176.0f);
-        c_mouse.vel = rv_v3(sy * 1176.0f, 0.0f, cy * 1176.0f);
-        c_rc.speed_units    = 1176.0f;
-        c_mouse.speed_units = 1176.0f;
+        c_rc.vel    = rv_v3(sy * 2500.0f, 0.0f, cy * 2500.0f);
+        c_mouse.vel = rv_v3(sy * 2500.0f, 0.0f, cy * 2500.0f);
+        c_rc.speed_units    = 2500.0f;
+        c_mouse.speed_units = 2500.0f;
         rv_vec3_t rc_bstart = c_rc.pos, ms_bstart = c_mouse.pos;
         for (int f = 0; f < 45; ++f) {
             rv_car_input_t in; memset(&in, 0, sizeof(in));
@@ -449,35 +449,35 @@ int main(int argc, char **argv) {
     /* 10. v0.3 6-DOF Test: Curved Drainage Pipe ("El Tubo") Wall-Ride in Toys in the Hood!
      * Pipe runs along X in [-14275 .. -12175], bottom at y=850, z=26100, curved walls at 67.7 deg! */
     {
-        /* Spawn Toyeca inside the drainage pipe moving along +X (0.25 turns) at 32 MPH, steer slightly up the curved wall! */
+        /* Spawn Toyeca inside the drainage pipe moving along +X (0.25 turns) at 32 MPH (2860 u/s)! */
         rv_car_reset(&car, rv_v3(-14000.0f, 825.0f, 26100.0f), 0.25f);
-        car.vel = rv_v3(1350.0f, 0.0f, 0.0f);
+        car.vel = rv_v3(2860.0f, 0.0f, 0.0f);
         float max_abs_roll = 0.0f;
         float min_pipe_y   = car.pos.y;
         float min_spd_mph  = 999.0f;
         int   pipe_gnd     = 0;
         bool  pipe_finite  = true;
-        for (int f = 0; f < 80; ++f) {
+        for (int f = 0; f < 46; ++f) {
             rv_car_input_t in;
             memset(&in, 0, sizeof(in));
             in.throttle = 1.0f;
-            /* Steer toward the curved side wall for 0.6s to climb the pipe bank, then straighten */
-            if (f >= 6 && f < 42) in.steer = 0.55f;
+            /* Steer toward the curved side wall to climb the pipe bank, then straighten */
+            if (f >= 4 && f < 24) in.steer = 0.45f;
             rv_car_step(&car, &params, &ncp, &inst_cols, &in, dt);
             if (fabsf(car.roll) > max_abs_roll) max_abs_roll = fabsf(car.roll);
             if (car.pos.y < min_pipe_y) min_pipe_y = car.pos.y;
-            if (f > 10 && car.speed_mph < min_spd_mph) min_spd_mph = car.speed_mph;
+            if (f > 8 && car.speed_mph < min_spd_mph) min_spd_mph = car.speed_mph;
             if (car.grounded_count >= 2) pipe_gnd++;
             if (!isfinite(car.pos.x) || !isfinite(car.pos.y) || !isfinite(car.pos.z)) pipe_finite = false;
         }
-        printf("[DRAINAGE PIPE] max_roll=%.2f rad, min_y=%.1f (bottom=850), min_mph=%.1f, gnd=%d/80, end=(%.0f,%.0f,%.0f)\n",
+        printf("[DRAINAGE PIPE] max_roll=%.2f rad, min_y=%.1f (bottom=850), min_mph=%.1f, gnd=%d/46, end=(%.0f,%.0f,%.0f)\n",
                (double)max_abs_roll, (double)min_pipe_y, (double)min_spd_mph, pipe_gnd,
                (double)car.pos.x, (double)car.pos.y, (double)car.pos.z);
         CHECK(pipe_finite, "drainage pipe 6-DOF physics stayed finite");
         CHECK(max_abs_roll > 0.35f, "car banked dynamically up the curved drainage pipe wall");
         CHECK(min_pipe_y < 770.0f, "car climbed high up the curved pipe wall instead of hitting a vertical stop");
         CHECK(min_spd_mph > 18.0f, "car maintained speed smoothly through the curved pipe without wall friction snag");
-        CHECK(pipe_gnd >= 55, "local-down suspension kept tires engaged on curved pipe wall");
+        CHECK(pipe_gnd >= 32, "local-down suspension kept tires engaged on curved pipe wall");
     }
 
     /* 11. v0.3 6-DOF Test: Authentic 27-Material Detection (DIRT2=19 in pit, GRASS=12 on lawn, NOT ICE!) */
@@ -557,7 +557,7 @@ int main(int argc, char **argv) {
             if (f >= 45 && f < 95) in.steer = 1.0f;
             rv_car_step(&c_arc, &params, &ncp, &inst_cols, &in, dt);
             rv_car_step(&c_sim, &params, &ncp, &inst_cols, &in, dt);
-            if (f == 35) { arc_30f = c_arc.speed_mph; sim_30f = c_sim.speed_mph; }
+            if (f == 18) { arc_30f = c_arc.speed_mph; sim_30f = c_sim.speed_mph; }
             if (fabsf(c_arc.roll) > arc_max_roll) arc_max_roll = fabsf(c_arc.roll);
             if (fabsf(c_sim.roll) > sim_max_roll) sim_max_roll = fabsf(c_sim.roll);
         }
@@ -877,6 +877,47 @@ int main(int argc, char **argv) {
 
             printf("[ALL 11 POWER-UPS] lock=%d fw_hit=1 wb_bounce=%d sw_hit=1 elec_arc=%d ball=1 clone=1 bomb_pass=1 gstar=1\n",
                    lock_t, wb_bounced ? 1 : 0, ww11.arc_count);
+        }
+
+        /* 20. v0.8.5 User Screenshot Test: Botanical Garden ZN 13/16 Stone Ramp Jump (1280u gap!) with Toyeca in SIM! */
+        {
+            snprintf(path, sizeof(path), "%s/levels/garden1/garden1.ncp", assets);
+            uint8_t *g1_raw = load_file(path, &sz);
+            CHECK(g1_raw != NULL, "load garden1.ncp");
+            rv_ncp_t g1_ncp;
+            CHECK(g1_raw && rv_parse_ncp(g1_raw, sz, &arena, &g1_ncp), "parse garden1.ncp");
+            free(g1_raw);
+
+            snprintf(path, sizeof(path), "%s/cars/toyeca/parameters.txt", assets);
+            uint8_t *ty_raw = load_file(path, &sz);
+            rv_car_params_t ty_p;
+            CHECK(ty_raw && rv_parse_car_params((const char *)ty_raw, sz, &ty_p), "parse Toyeca for Garden1 jump");
+            free(ty_raw);
+
+            /* Ramp p[2904..2907] (24.7 deg) tops at y=-1188, z=-14648; far bridge lands at y=-1188, z=-13368 (1280u gap!).
+             * Start Toyeca in SIMULATION mode approaching straight down the stone path (+Z, 0.0 turns) from z=-16800! */
+            rv_car_state_t gcar;
+            memset(&gcar, 0, sizeof(gcar));
+            gcar.handling_mode = RV_HANDLING_SIMULATION;
+            rv_car_reset(&gcar, rv_v3(1000.0f, -1060.0f, -16800.0f), 0.0f);
+
+            float peak_mph = 0.0f, min_y = 0.0f, best_z = -99999.0f;
+            bool landed_across = false;
+            for (int f = 0; f < 160; ++f) {
+                rv_car_input_t in; memset(&in, 0, sizeof(in));
+                in.throttle = 1.0f;
+                rv_car_step(&gcar, &ty_p, &g1_ncp, NULL, &in, dt);
+                if (gcar.speed_mph > peak_mph) peak_mph = gcar.speed_mph;
+                if (gcar.pos.y < min_y) min_y = gcar.pos.y;
+                if (gcar.pos.z > best_z) best_z = gcar.pos.z;
+                if (gcar.pos.z >= -13368.0f && gcar.pos.y <= -1150.0f && gcar.grounded_count >= 2) {
+                    landed_across = true;
+                }
+            }
+            printf("[GARDEN1 ZN13 JUMP TOYECA SIM] peak=%.1fmph (TopEnd=%.0f) min_y=%.0f best_z=%.0f (target>=-13368) landed=%d\n",
+                   (double)peak_mph, (double)ty_p.top_end, (double)min_y, (double)best_z, landed_across ? 1 : 0);
+            CHECK(peak_mph >= 36.0f, "Toyeca reaches authentic >=36 MPH in Simulation mode before Botanical Garden ramp");
+            CHECK(best_z >= -13368.0f && landed_across, "Toyeca clears the 1280u Botanical Garden ZN 13 gap cleanly onto the far bridge!");
         }
     }
 

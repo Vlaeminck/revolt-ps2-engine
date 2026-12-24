@@ -219,11 +219,11 @@ uint32_t rv_weapons_fire(rv_weapons_world_t *ww,
 
     rv_car_state_t *car = &cars[racer_idx];
 
-    /* 1. BATTERY TURBO (Orange 3D body aura, 6.0s speed+grip, cancels & blocks Electro/Star!) */
+    /* 1. BATTERY TURBO (Orange 3D env aura, 6.0s speed+grip, cancels & blocks Electro/Star!) */
     if (pwr == RV_PWR_BATTERY) {
         car->turbo_timer  = 6.0f;
         car->zapped_timer = 0.0f;
-        car->vel = rv_v3_mad(car->vel, car->fwd, 280.0f);
+        car->vel = rv_v3_mad(car->vel, car->fwd, 460.0f);
         return RV_WPN_SFX_TURBO;
     }
 
@@ -314,7 +314,7 @@ uint32_t rv_weapons_fire(rv_weapons_world_t *ww,
         sw->active = true;
         sw->owner  = racer_idx;
         sw->pos    = rv_v3_add(rv_v3_mad(car->pos, car->fwd, 58.0f), rv_v3(0.0f, -16.0f, 0.0f));
-        float spd  = RV_MAX(rv_v3_len(car->vel) + 1150.0f, 1480.0f);
+        float spd  = RV_MAX(rv_v3_len(car->vel) + 1700.0f, 3200.0f);
         rv_vec3_t fdir = rv_v3_norm(rv_v3(car->fwd.x, 0.0f, car->fwd.z));
         if (rv_v3_len_sq(fdir) < 1e-4f) fdir = car->fwd;
         sw->vel    = rv_v3_scale(fdir, spd);
@@ -338,15 +338,15 @@ uint32_t rv_weapons_fire(rv_weapons_world_t *ww,
 
         if (pr->kind == RV_PWR_FIREWORK) {
             pr->pos = rv_v3_add(car->pos, rv_v3_add(rv_v3_scale(car->fwd, 56.0f), rv_v3(0.0f, -20.0f, 0.0f)));
-            float launch_spd = RV_MAX(rv_v3_len(car->vel) + 1150.0f, 1750.0f);
+            float launch_spd = RV_MAX(rv_v3_len(car->vel) + 1850.0f, 3600.0f);
             pr->vel  = rv_v3_scale(car->fwd, launch_spd);
             pr->life = 3.4f;
         } else {
             /* Water Balloon: throw forward (or backward if holding L1 rear-view!) in a bouncy arc */
             rv_vec3_t dir = fire_back ? rv_v3_scale(car->fwd, -1.0f) : car->fwd;
             pr->pos = rv_v3_add(car->pos, rv_v3_add(rv_v3_scale(dir, 52.0f), rv_v3(0.0f, -24.0f, 0.0f)));
-            float base_spd = fire_back ? 720.0f : RV_MAX(rv_v3_len(car->vel) + 740.0f, 1180.0f);
-            pr->vel  = rv_v3_add(rv_v3_scale(dir, base_spd), rv_v3(0.0f, -460.0f, 0.0f));
+            float base_spd = fire_back ? 1050.0f : RV_MAX(rv_v3_len(car->vel) + 1150.0f, 2200.0f);
+            pr->vel  = rv_v3_add(rv_v3_scale(dir, base_spd), rv_v3(0.0f, -520.0f, 0.0f));
             pr->life = 3.0f;
             pr->bounces = 0;
         }
@@ -541,10 +541,10 @@ uint32_t rv_weapons_update(rv_weapons_world_t *ww,
             pr->vel.y += 1500.0f * dt;
         }
 
-        /* 2-substep motion prevents high-speed tunneling through cars or thin walls! */
-        float sub_dt = dt * 0.5f;
+        /* 3-substep motion prevents high-speed 3600+ u/s rockets tunneling through cars or thin walls! */
+        float sub_dt = dt * (1.0f / 3.0f);
         bool exploded = false;
-        for (int sub = 0; sub < 2 && !exploded; ++sub) {
+        for (int sub = 0; sub < 3 && !exploded; ++sub) {
             pr->pos = rv_v3_mad(pr->pos, pr->vel, sub_dt);
 
             /* Check .ncp track floor/wall collision */

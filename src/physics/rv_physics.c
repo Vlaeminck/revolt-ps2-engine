@@ -11,8 +11,11 @@
  * Internal sub-stepping: 4x per 60 Hz frame (240 Hz) — unconditionally stable for stiff
  * Stiffness=1000 springs (w_n * dt ~= 0.186 << 2.0) and zero-tunneling on thin ramps.
  */
+/* Authentic Re-Volt world scale: 1 meter = 200 units, Gravity = 2200 u/s^2,
+ * 1 MPH (0.44704 m/s) = 89.408 Re-Volt units/s (matches parameters.txt TopEnd directly!). */
 #define RV_GRAVITY        2200.0f
-#define RV_SPEED_TO_MPH   (1.0f / 42.0f)
+#define RV_MPH_TO_UNITS   89.408f
+#define RV_SPEED_TO_MPH   (1.0f / RV_MPH_TO_UNITS)
 #define RV_PHYS_SUBSTEPS  4
 
 const char *rv_material_name(uint32_t mat) {
@@ -182,6 +185,24 @@ static void build_nearby_insts(const rv_inst_colliders_t *inst_cols,
     out->count = 0;
     if (!inst_cols || !inst_cols->fin || !inst_cols->ncps) return;
     const rv_fin_t *fin = inst_cols->fin;
+    if (inst_cols->solid_indices && inst_cols->solid_count >= 0) {
+        /* Fast path: iterate ONLY solid props with valid .ncp (cuts Botanical Garden 185 -> ~12!) */
+        for (int s = 0; s < inst_cols->solid_count; ++s) {
+            int32_t i = inst_cols->solid_indices[s];
+            const rv_instance_t *it = &fin->items[i];
+            const rv_ncp_t *incp = &inst_cols->ncps[it->ncp_idx];
+            float rad = incp->bound_radius + 220.0f;
+            float ddx = car_pos.x - it->pos.x;
+            float ddy = car_pos.y - it->pos.y;
+            float ddz = car_pos.z - it->pos.z;
+            if (ddx * ddx + ddy * ddy + ddz * ddz <= rad * rad) {
+                if (out->count < RV_MAX_NEARBY_INST) {
+                    out->indices[out->count++] = i;
+                }
+            }
+        }
+        return;
+    }
     for (int32_t i = 0; i < fin->count; ++i) {
         const rv_instance_t *it = &fin->items[i];
         if (it->ncp_idx < 0 || it->ncp_idx >= inst_cols->ncp_count) continue;
@@ -557,9 +578,13 @@ static void resolve_8pt_chassis_hull(rv_car_state_t *car,
     float oz[8] = {  half_l,  half_l, -half_l, -half_l,  half_l * 0.55f,  half_l * 0.55f, -half_l * 0.55f, -half_l * 0.55f };
     float rr[8] = {  rad_low, rad_low, rad_low, rad_low, rad_roof,        rad_roof,        rad_roof,        rad_roof       };
 
-    /* Player: full 2 iters x 8 probes; AI upright: 1 iter x 4 bumper probes (adds roof only if tilted!) */
+    /* Player: full 2 iters x 8 probes; AI upright grounded: 2 front bumper probes (cuts Garden1 PH in half!) */
     int max_iters = car->is_ai_lod ? 1 : 2;
-    int probe_cnt = (car->is_ai_lod && car->down.y > 0.65f) ? 4 : 8;
+    int probe_cnt = 8;
+    if (car->is_ai_lod) {
+        if (car->down.y > 0.75f && car->grounded_count >= 3) probe_cnt = 2;
+        else if (car->down.y > 0.60f)                        probe_cnt = 4;
+    }
 
     for (int iter = 0; iter < max_iters; ++iter) {
         for (int s = 0; s < probe_cnt; ++s) {
@@ -584,26 +609,29 @@ static void car_substep_6dof(rv_car_state_t *car,
                              const rv_nearby_insts_t *nearby,
                              const rv_car_input_t *in,
                              float dt) {
-    /* Handling profile multipliers: ARCADE (snappy, planted, forgiving) vs SIMULATION (raw, weighty, lively) */
+    /* Handling profile multipliers: ARCADE (planted, forgiving) vs SIMULATION (lively roll/drift, FULL power!) */
     bool is_sim = (car->handling_mode == RV_HANDLING_SIMULATION);
-    float mode_accel_mul   = is_sim ? 0.94f : 1.08f;
-    float mode_brake_mul   = is_sim ? 0.88f : 1.12f;
-    float mode_lat_mul     = is_sim ? 0.80f : 1.14f;
-    float mode_arb_mul     = is_sim ? 0.35f : 1.65f;
-    float mode_roll_lever  = is_sim ? 0.62f : 0.20f; /* fraction of vertical lever on tire forces */
-    float mode_yaw_damp    = is_sim ? 2.8f  : 4.4f;
+    float mode_accel_mul   = is_sim ? 0.98f : 1.08f;
+    float mode_brake_mul   = is_sim ? 0.94f : 1.12f;
+    float mode_lat_mul     = is_sim ? 0.88f : 1.12f;
+    float mode_arb_mul     = is_sim ? 0.45f : 1.65f;
+    float mode_roll_lever  = is_sim ? 0.25f : 0.10f; /* scaled for true 2000+ u/s^2 tire forces -> deep roll without flat-ground flip! */
+    float mode_yaw_damp    = is_sim ? 2.9f  : 4.4f;
 
-    /* Per-car authentic rigid-body parameters from parameters.txt */
+    /* Per-car authentic rigid-body parameters from parameters.txt (true Re-Volt TopEnd u/s scale!) */
     float mass          = RV_CLAMP(params->mass, 0.70f, 4.50f);
     float inv_mass      = 1.0f / mass;
     float water_spd_mul = (car->water_slow_timer > 0.0f) ? 0.62f : 1.0f;
-    float turbo_spd_mul = (car->turbo_timer > 0.0f) ? 1.38f : ((car->shield_timer > 0.0f) ? 1.12f : 1.0f);
-    float turbo_acc_mul = (car->turbo_timer > 0.0f) ? 1.55f : ((car->shield_timer > 0.0f) ? 1.15f : 1.0f);
+    float turbo_spd_mul = (car->turbo_timer > 0.0f) ? 1.22f : ((car->shield_timer > 0.0f) ? 1.10f : 1.0f);
+    float turbo_acc_mul = (car->turbo_timer > 0.0f) ? 1.60f : ((car->shield_timer > 0.0f) ? 1.15f : 1.0f);
     if (car->zapped_timer > 0.0f && car->turbo_timer <= 0.0f) {
         turbo_acc_mul = 0.0f; /* Electro Pulse / Global Star cuts engine power! */
     }
-    float max_fwd_speed = RV_CLAMP(params->top_speed * 42.0f, 800.0f, 2500.0f) * turbo_spd_mul * water_spd_mul;
-    float max_rev_speed = max_fwd_speed * 0.38f;
+    float base_top_u    = (params->top_end > 1200.0f && params->top_end < 6200.0f)
+                          ? params->top_end
+                          : (params->top_speed * RV_MPH_TO_UNITS);
+    float max_fwd_speed = RV_CLAMP(base_top_u, 1800.0f, 5200.0f) * turbo_spd_mul * water_spd_mul;
+    float max_rev_speed = max_fwd_speed * 0.36f;
     /* Clamp special bonus cars (Panga, Probe UFO, Clockwork have Acc=50.0 in parameters.txt) */
     float acc_stat      = RV_CLAMP((params->acc > 0.5f) ? params->acc : 5.5f, 2.5f, 12.5f);
     float downforce     = RV_CLAMP(params->downforce_mod, 0.5f, 5.0f);
@@ -628,8 +656,8 @@ static void car_substep_6dof(rv_car_state_t *car,
             ? RV_CLAMP(params->engine_rate * 0.58f, 1.8f, 5.0f)
             : 2.1f;
         car->glow_rpm += (target_rpm - car->glow_rpm) * RV_CLAMP(spool_rate * dt, 0.0f, 1.0f);
-        /* Glow nitro band: softer low-end launch (0.64x), surging to 1.14x at peak RPM! */
-        class_torque_mul = 0.64f + 0.50f * car->glow_rpm;
+        /* Glow nitro band: lively progressive spool (0.76x off line -> 1.18x peak RPM!) */
+        class_torque_mul = 0.76f + 0.42f * car->glow_rpm;
     } else {
         car->glow_rpm = RV_CLAMP(fabsf(cur_fwd_spd) / RV_MAX(max_fwd_speed, 400.0f), 0.0f, 1.0f);
         /* Electric: instant punch off the line (1.10x low-end, tapering to 0.94x top-end) */
@@ -647,8 +675,8 @@ static void car_substep_6dof(rv_car_state_t *car,
     }
     if (front_steer_ratio < 0.05f) front_steer_ratio = 0.40f;
 
-    /* Speed-sensitive steering angle response */
-    float spd_steer_damp = 1.0f / (1.0f + fabsf(cur_fwd_spd) * (0.00045f + (1.0f - steer_mod) * 0.00040f));
+    /* Speed-sensitive steering angle response (scaled for true Re-Volt ~2800..4000 u/s speeds!) */
+    float spd_steer_damp = 1.0f / (1.0f + fabsf(cur_fwd_spd) * (0.00024f + (1.0f - steer_mod) * 0.00022f));
     float max_steer_rad = RV_CLAMP(0.36f + front_steer_ratio * 0.38f, 0.40f, 0.62f) * spd_steer_damp;
     float target_steer  = in->steer * max_steer_rad;
     float steer_rate    = RV_CLAMP(params->steer_rate * 3.4f, 6.0f, 18.0f);
@@ -826,10 +854,10 @@ static void car_substep_6dof(rv_car_state_t *car,
         avg_n = rv_v3_norm(avg_n);
         car->ground_normal = rv_v3_norm(rv_v3_lerp(car->ground_normal, avg_n, RV_CLAMP(18.0f * dt, 0.0f, 1.0f)));
 
-        /* Powered drive scaling: authentic RC 0->top launch with Mass, Class (Elec/Glow) & Turbo */
-        float mass_accel_mul = 1.36f / (0.56f + 0.50f * mass);
-        float eng_rate_mul   = RV_CLAMP(0.84f + params->engine_rate * 0.032f, 0.85f, 1.32f);
-        float total_drive_accel = (1020.0f + acc_stat * 285.0f) * mass_accel_mul * eng_rate_mul *
+        /* Powered drive scaling: authentic RC 0->top launch at true Re-Volt TopEnd (u/s) scale! */
+        float mass_accel_mul = 1.40f / (0.58f + 0.46f * mass);
+        float eng_rate_mul   = RV_CLAMP(0.88f + params->engine_rate * 0.032f, 0.88f, 1.34f);
+        float total_drive_accel = (2380.0f + acc_stat * 645.0f) * mass_accel_mul * eng_rate_mul *
                                   mode_accel_mul * class_torque_mul * turbo_acc_mul;
         float inv_powered = (powered_total > 0) ? (1.0f / (float)powered_total) : 0.25f;
 
@@ -837,8 +865,8 @@ static void car_substep_6dof(rv_car_state_t *car,
         bool is_rwd = (params->trans == 2 || (powered_total == 2 && !params->wheels[0].is_powered && params->wheels[2].is_powered));
         bool is_fwd = (params->trans == 1 || (powered_total == 2 && params->wheels[0].is_powered && !params->wheels[2].is_powered));
         float lat_car_spd = fabsf(rv_v3_dot(car->vel, car->right));
-        float under_excess = RV_CLAMP((fabsf(cur_fwd_spd) + lat_car_spd * 2.2f - params->under_thresh) /
-                                      RV_MAX(params->under_range, 250.0f), 0.0f, 1.0f);
+        float under_excess = RV_CLAMP((fabsf(cur_fwd_spd) * 0.55f + lat_car_spd * 1.4f - params->under_thresh) /
+                                      RV_MAX(params->under_range, 350.0f), 0.0f, 1.0f);
         float u_max = RV_CLAMP(params->under_max, 0.20f, 1.0f);
         /* Lower UnderRear relative to UnderFront means rear axle breaks traction much earlier (Pest Control!) */
         float rear_loose_bias  = RV_CLAMP(1.15f - (params->under_rear / 2800.0f), 0.15f, 1.0f);
@@ -914,9 +942,9 @@ static void car_substep_6dof(rv_car_state_t *car,
             }
 
             if (in->brake > 0.01f) {
-                if (v_lon > 35.0f) {
-                    /* All 4 wheels brake! Scaled by friction, inverse mass, load transfer & handling mode */
-                    float brake_a = (460.0f + 225.0f * grip_norm) * (1.26f / (0.66f + 0.35f * mass)) * mode_brake_mul;
+                if (v_lon > 55.0f) {
+                    /* All 4 wheels brake! Scaled for true Re-Volt velocities (~3000-4000 u/s) */
+                    float brake_a = (920.0f + 440.0f * grip_norm) * (1.26f / (0.66f + 0.35f * mass)) * mode_brake_mul;
                     float f_brk = in->brake * mass * brake_a * grip_mul * load_grip;
                     /* Clamp so braking cannot reverse sign in a single substep */
                     float max_stop = (v_lon * mass * 0.25f) / dt;
@@ -953,24 +981,24 @@ static void car_substep_6dof(rv_car_state_t *car,
                 personality_mul = RV_CLAMP(1.0f - front_drop, 0.58f, 1.05f);
             }
 
-            float lat_k = (rear_drift ? (0.85f * drift_norm) : (2.75f * grip_norm * personality_mul)) * mode_lat_mul;
+            float lat_k = (rear_drift ? (1.05f * drift_norm) : (3.15f * grip_norm * personality_mul)) * mode_lat_mul;
             float f_lat = -v_lat * mass * lat_k * grip_mul * load_grip;
-            /* Friction circle cap prevents unrealistic lateral impulses on sudden spikes */
-            float max_lat_f = mass * (is_sim ? 960.0f : 1260.0f) * grip_norm * personality_mul * grip_mul * load_grip;
+            /* Friction circle cap scaled for true Re-Volt 3500+ u/s speeds */
+            float max_lat_f = mass * (is_sim ? 2050.0f : 2650.0f) * grip_norm * personality_mul * grip_mul * load_grip;
             f_lat = RV_CLAMP(f_lat, -max_lat_f, max_lat_f);
 
-            /* Compute live per-wheel skidmark intensity [0..1]:
+            /* Compute live per-wheel skidmark intensity [0..1] scaled for true 2800..4000 u/s velocities:
              * - Subtle marks on brisk cornering (depends on lateral force / steer load)
              * - Strong marks on hard braking, handbrake drift, RWD power-oversteer, or oil slick! */
-            float slip_lat   = RV_CLAMP((fabsf(v_lat) - 95.0f) / 310.0f, 0.0f, 1.0f);
-            float slip_steer = (fabsf(in->steer) > 0.25f && fabsf(v_lon) > 260.0f)
-                               ? RV_CLAMP((fabsf(in->steer) * fabsf(v_lon) / 1450.0f) * (1.25f - personality_mul), 0.0f, 0.55f)
+            float slip_lat   = RV_CLAMP((fabsf(v_lat) - 340.0f) / 1450.0f, 0.0f, 1.0f);
+            float slip_steer = (fabsf(in->steer) > 0.25f && fabsf(v_lon) > 650.0f)
+                               ? RV_CLAMP((fabsf(in->steer) * fabsf(v_lon) / 3600.0f) * (1.25f - personality_mul), 0.0f, 0.55f)
                                : 0.0f;
-            float slip_brk   = (in->brake > 0.35f && v_lon > 190.0f)
-                               ? RV_CLAMP(in->brake * (v_lon / 680.0f), 0.25f, 0.90f)
+            float slip_brk   = (in->brake > 0.35f && v_lon > 450.0f)
+                               ? RV_CLAMP(in->brake * (v_lon / 1600.0f), 0.25f, 0.90f)
                                : 0.0f;
-            float slip_hb    = (rear_drift && fabsf(v_lon) > 120.0f) ? 0.85f : 0.0f;
-            float slip_oil   = (car->oil_spin_timer > 0.0f && fabsf(v_lon) > 80.0f) ? 0.95f : 0.0f;
+            float slip_hb    = (rear_drift && fabsf(v_lon) > 300.0f) ? 0.85f : 0.0f;
+            float slip_oil   = (car->oil_spin_timer > 0.0f && fabsf(v_lon) > 200.0f) ? 0.95f : 0.0f;
             float w_slip     = RV_MAX(RV_MAX(slip_lat, slip_steer), RV_MAX(slip_brk, RV_MAX(slip_hb, slip_oil)));
             car->wheel_slip[w] = RV_CLAMP(w_slip, 0.0f, 1.0f);
 

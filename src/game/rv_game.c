@@ -100,16 +100,18 @@ static rv_ncp_t        g_inst_ncps[RV_MAX_INST_MODELS];
 static bool            g_inst_has_ncp[RV_MAX_INST_MODELS];
 static char            g_inst_names[RV_MAX_INST_MODELS][12];
 static int             g_inst_model_count = 0;
+static int32_t         g_solid_fin_indices[512];
+static int             g_solid_fin_count  = 0;
 static int             g_tpages_loaded = 0;
 static bool            g_has_skybox    = false;
 
-/* Shared MISC models (whip aerial, pickup bolt, all weapon models) + FX atlases */
+/* Shared MISC models (whip aerial, pickup bolt, all weapon models) + FX/Env atlases */
 static rv_prm_t g_mdl_aerial, g_mdl_aerialt, g_mdl_pickup, g_mdl_firework, g_mdl_wbomb, g_mdl_star;
 static rv_prm_t g_mdl_ball, g_mdl_fuse, g_mdl_rings;
 static bool     g_has_aerial = false, g_has_aerialt = false, g_has_pickup = false;
 static bool     g_has_firework = false, g_has_wbomb = false, g_has_star = false;
 static bool     g_has_ball = false, g_has_fuse = false, g_has_rings = false;
-static bool     g_has_fx1 = false, g_has_fx2 = false;
+static bool     g_has_fx1 = false, g_has_fx2 = false, g_has_env = false;
 static int      g_debug_wpn_idx = 0;
 
 /* Racers (0 = Player, 1..2 = 2 AI Opponents) */
@@ -426,6 +428,15 @@ static bool load_race_assets(int track_idx, int car_idx) {
         }
     }
 
+    /* Pre-filter ONLY solid .fin instances with valid .ncp (cuts Botanical Garden 185 -> ~12!) */
+    g_solid_fin_count = 0;
+    for (int32_t i = 0; i < g_fin.count && g_solid_fin_count < 512; ++i) {
+        int ni = g_fin.items[i].ncp_idx;
+        if (ni >= 0 && ni < g_inst_model_count && g_inst_ncps[ni].poly_count > 0) {
+            g_solid_fin_indices[g_solid_fin_count++] = i;
+        }
+    }
+
     snprintf(path, sizeof(path), "LEVELS/%s/WORLD.TAZ", tid);
     uint8_t *taz_buf = plat_vfs_read_file(path, &g_level_arena, &sz);
     if (taz_buf) rv_parse_taz(taz_buf, sz, &g_level_arena, &g_taz);
@@ -438,7 +449,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
     uint8_t *fob_buf = plat_vfs_read_file(path, &g_level_arena, &sz);
     if (fob_buf) rv_parse_fob(fob_buf, sz, &g_level_arena, &g_fob);
 
-    /* 4c. Shared MISC models (flexible antenna, pickup lightning, all 11 weapons) + Fxpage1/2 atlases */
+    /* 4c. Shared MISC models (flexible antenna, pickup lightning, all 11 weapons) + Fxpage1/2 + Envroll */
     g_has_aerial   = load_misc_prm("MISC/AERIAL.PRM",   &g_mdl_aerial);
     g_has_aerialt  = load_misc_prm("MISC/AERIALT.PRM",  &g_mdl_aerialt);
     g_has_pickup   = load_misc_prm("MISC/PICKUP.PRM",   &g_mdl_pickup);
@@ -451,6 +462,7 @@ static bool load_race_assets(int track_idx, int car_idx) {
 
     g_has_fx1 = false;
     g_has_fx2 = false;
+    g_has_env = false;
     {
         uint8_t *fx1b = plat_vfs_read_file("MISC/FXPAGE1.R2T", &g_level_arena, &sz);
         if (fx1b && sz > 0) {
@@ -464,6 +476,13 @@ static bool load_race_assets(int track_idx, int car_idx) {
             rv_tex_t fx2t;
             if (rv_parse_r2t(fx2b, sz, &g_level_arena, &fx2t)) {
                 g_has_fx2 = rv_vram_register_tex(RV_TPAGE_FX2, &fx2t);
+            }
+        }
+        uint8_t *envb = plat_vfs_read_file("MISC/ENVROLL.R2T", &g_level_arena, &sz);
+        if (envb && sz > 0) {
+            rv_tex_t envt;
+            if (rv_parse_r2t(envb, sz, &g_level_arena, &envt)) {
+                g_has_env = rv_vram_register_tex(RV_TPAGE_ENV, &envt);
             }
         }
     }
@@ -522,7 +541,10 @@ static bool load_race_assets(int track_idx, int car_idx) {
 
     rv_weapons_init(&g_weapons, &g_fob);
 
-    rv_inst_colliders_t inst_cols = { &g_fin, g_inst_ncps, g_inst_model_count };
+    rv_inst_colliders_t inst_cols = {
+        &g_fin, g_inst_ncps, g_inst_model_count,
+        g_solid_fin_indices, g_solid_fin_count
+    };
     memset(&g_cam, 0, sizeof(g_cam));
     g_prev_look_back  = false;
     g_cam_toast_timer = 0.0f;
@@ -736,35 +758,33 @@ static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
             }
         }
 
-        /* ---- Authentic 3D Energy Body Auras Wrapping the Car Chassis! ---- */
+        /* ---- Skin-Tight Glossy Re-Volt Energy Auras Fused onto Car Paint (1-batch STQ!) ---- */
         if (car->turbo_timer > 0.0f) {
-            /* BATTERY TURBO: Pulsing ORANGE energy aura hugging the exact 3D body silhouette! */
-            float pulse = 0.85f + 0.15f * sinf(g_weapons.anim_time * 12.0f);
-            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 3.6f * pulse,
-                                rv_rgba(255, 110, 8, 95), rv_rgba(255, 195, 28, 225),
-                                g_weapons.anim_time * 10.0f);
+            /* BATTERY TURBO: Skin-tight shimmering burnt-orange / golden-amber metallic glaze! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 0.70f,
+                                rv_rgba(255, 85, 8, 125), rv_rgba(255, 200, 42, 220),
+                                g_weapons.anim_time * 9.0f);
         }
         if (car->electro_timer > 0.0f) {
-            /* ELECTRO PULSE: Crackling ELECTRIC BLUE aura wrapping the entire car body! */
-            float pulse = 0.85f + 0.22f * sinf(g_weapons.anim_time * 22.0f);
-            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 4.0f * pulse,
-                                rv_rgba(24, 130, 255, 100), rv_rgba(145, 240, 255, 235),
-                                g_weapons.anim_time * 18.0f);
+            /* ELECTRO PULSE: Skin-tight crackling electric-blue / cyan metallic glaze! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 0.75f,
+                                rv_rgba(20, 120, 255, 130), rv_rgba(145, 240, 255, 230),
+                                g_weapons.anim_time * 16.0f);
         }
         if (car->bomb_timer > 0.0f && car->bomb_timer < 3.5f) {
-            /* BOMB CRITICAL (<3.5s): Rapid flashing red-orange danger aura! */
+            /* BOMB CRITICAL (<3.5s): Rapid flashing red-orange danger pulse! */
             float flash = 0.5f + 0.5f * sinf(g_weapons.anim_time * 28.0f);
             if (flash > 0.35f) {
-                rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 3.8f,
-                                    rv_rgba(255, 40, 15, 95), rv_rgba(255, 140, 20, 215),
-                                    g_weapons.anim_time * 24.0f);
+                rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 0.50f,
+                                    rv_rgba(255, 35, 10, 125), rv_rgba(255, 130, 20, 225),
+                                    g_weapons.anim_time * 22.0f);
             }
         }
         if (car->star_flash_timer > 0.0f) {
-            /* GLOBAL STAR: Golden energy burst wrapping car + spinning golden star overhead! */
-            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 4.4f,
-                                rv_rgba(255, 210, 40, 115), rv_rgba(255, 250, 140, 235),
-                                g_weapons.anim_time * 14.0f);
+            /* GLOBAL STAR: Skin-tight radiant golden sheen + spinning golden star overhead! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 0.60f,
+                                rv_rgba(255, 205, 30, 145), rv_rgba(255, 250, 145, 240),
+                                g_weapons.anim_time * 12.0f);
             if (g_has_star) {
                 rv_mat4_t sm, rm, sc, tmp;
                 rv_mat4_translate(&sm, car->pos.x, car->pos.y - 46.0f, car->pos.z);
@@ -777,10 +797,10 @@ static bool render_racer_complete(int idx, bool hide_body, float max_dist) {
             }
         }
         if (car->zapped_timer > 0.0f) {
-            /* Short-circuited victim: crackling electric cyan sparks over hood! */
-            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 2.4f,
-                                rv_rgba(70, 110, 255, 65), rv_rgba(170, 225, 255, 185),
-                                g_weapons.anim_time * 30.0f);
+            /* Short-circuited victim: crackling electric cyan skin shimmer! */
+            rv_render_mesh_aura(&vis->body.mesh, &body_mtx, 0.40f,
+                                rv_rgba(65, 110, 255, 95), rv_rgba(170, 225, 255, 200),
+                                g_weapons.anim_time * 28.0f);
         }
     }
     return true;
@@ -840,11 +860,6 @@ static void render_pickups_and_weapons(void) {
             mtx.m[1][0] = ax_x.y * sc; mtx.m[1][1] = ax_y.y * sc; mtx.m[1][2] = ax_z.y * sc; mtx.m[1][3] = pr->pos.y;
             mtx.m[2][0] = ax_x.z * sc; mtx.m[2][1] = ax_y.z * sc; mtx.m[2][2] = ax_z.z * sc; mtx.m[2][3] = pr->pos.z;
             rv_render_mesh_tinted(&g_mdl_firework.mesh, &mtx, RV_TPAGE_UNTEXTURED, 1.85f, 1.10f, 0.65f);
-            /* Glowing orange rocket thruster flare right behind tail */
-            rv_vec3_t tail = rv_v3_mad(pr->pos, dir, -28.0f);
-            rv_render_billboard_fx(tail, 22.0f, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                                   0.25f, 0.0f, 0.50f, 0.25f,
-                                   rv_rgba(255, 185, 50, 230), true);
         } else if (pr->kind == RV_PWR_WBALLOON && g_has_wbomb) {
             rv_mat4_t tm, rm, sc, tmp, mtx;
             rv_mat4_translate(&tm, pr->pos.x, pr->pos.y, pr->pos.z);
@@ -876,40 +891,18 @@ static void render_pickups_and_weapons(void) {
         }
     }
 
-    /* 3. Oil Slicks (dark glossy 3D puddle quads on track) */
+    /* 3. Organic 12-Lobe Glossy Iridescent Oil Slicks (no square edges!) */
     for (int i = 0; i < RV_MAX_OILS; ++i) {
         const rv_oil_slick_t *oil = &g_weapons.oils[i];
         if (!oil->active) continue;
-        if (!rv_render_sphere_visible(oil->pos, 64.0f)) continue;
-        float r = 48.0f;
-        float y = oil->pos.y - 2.0f;
-        rv_render_quad_3d_flat(
-            rv_v3(oil->pos.x - r, y, oil->pos.z - r),
-            rv_v3(oil->pos.x + r, y, oil->pos.z - r),
-            rv_v3(oil->pos.x + r, y, oil->pos.z + r),
-            rv_v3(oil->pos.x - r, y, oil->pos.z + r),
-            rv_rgba(12, 12, 22, 215)
-        );
-        float r2 = 25.0f;
-        rv_render_quad_3d_flat(
-            rv_v3(oil->pos.x - r2, y - 0.8f, oil->pos.z - r2),
-            rv_v3(oil->pos.x + r2, y - 0.8f, oil->pos.z - r2),
-            rv_v3(oil->pos.x + r2, y - 0.8f, oil->pos.z + r2),
-            rv_v3(oil->pos.x - r2, y - 0.8f, oil->pos.z + r2),
-            rv_rgba(52, 34, 88, 175)
-        );
+        rv_render_oil_puddle(oil->pos, oil->normal, 54.0f, (uint32_t)(i * 37 + 11));
     }
 
-    /* 4. Traveling Electric Blue Shockwave Orbs + Energy Rings! */
+    /* 4. Traveling Electric Blue Shockwave Rings */
     for (int i = 0; i < RV_MAX_SHOCKWAVES; ++i) {
         const rv_shockwave_t *sw = &g_weapons.shockwaves[i];
         if (!sw->active) continue;
         if (!rv_render_sphere_visible(sw->pos, 180.0f)) continue;
-        float pulse = 52.0f + 16.0f * sinf(g_weapons.anim_time * 22.0f);
-        rv_render_billboard_fx(sw->pos, pulse, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                               0.0f, 0.25f, 0.25f, 0.50f,
-                               rv_rgba(95, 225, 255, 240), true);
-        /* Outer crackling ground wave ring */
         float r_out = 96.0f + 22.0f * sinf(g_weapons.anim_time * 18.0f);
         float r_in  = r_out - 20.0f;
         float y     = sw->pos.y + 8.0f;
@@ -936,30 +929,41 @@ static void render_pickups_and_weapons(void) {
         rv_render_bolt_3d(arc->from, arc->to, 4.5f, rv_rgba(120, 230, 255, 235), arc->seed);
     }
 
-    /* 6. Lightweight FX Particles (Fire explosions, water splashes, sparks, electric bursts) */
-    for (int i = 0; i < RV_MAX_FX_PARTICLES; ++i) {
-        const rv_fx_particle_t *p = &g_weapons.particles[i];
-        if (!p->active) continue;
-        float t = RV_CLAMP(p->age / RV_MAX(p->max_age, 0.05f), 0.0f, 1.0f);
-        uint8_t a = (uint8_t)RV_CLAMP((int)((1.0f - t) * 240.0f), 0, 240);
-        float sz  = p->size * (0.75f + 0.65f * t);
-        if (p->kind == RV_FX_EXPLOSION) {
-            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                                   0.25f, 0.0f, 0.50f, 0.25f,
-                                   rv_rgba(255, 195, 70, a), true);
-        } else if (p->kind == RV_FX_WATER_SPLASH) {
-            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                                   0.50f, 0.25f, 0.75f, 0.50f,
-                                   rv_rgba(110, 205, 255, a), true);
-        } else if (p->kind == RV_FX_ELECTRIC) {
-            rv_render_billboard_fx(p->pos, sz, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                                   0.0f, 0.25f, 0.25f, 0.50f,
-                                   rv_rgba(125, 230, 255, a), true);
-        } else {
-            rv_render_billboard_fx(p->pos, sz * 0.7f, g_has_fx1 ? RV_TPAGE_FX1 : -1,
-                                   0.75f, 0.125f, 0.8125f, 0.1875f,
-                                   rv_rgba(255, 165, 45, a), true);
+    /* 6. SINGLE-BATCH Additive FX Pass (ALL thrusters, shockwave orbs & 48 particles in 1 draw call!) */
+    {
+        int fx_id = g_has_fx1 ? RV_TPAGE_FX1 : -1;
+        rv_render_fx_begin(true);
+
+        for (int i = 0; i < RV_MAX_PROJECTILES; ++i) {
+            const rv_projectile_t *pr = &g_weapons.projectiles[i];
+            if (!pr->active || pr->kind != RV_PWR_FIREWORK) continue;
+            rv_vec3_t dir  = rv_v3_norm(pr->vel);
+            rv_vec3_t tail = rv_v3_mad(pr->pos, dir, -28.0f);
+            rv_render_fx_quad(tail, 22.0f, fx_id, 0.25f, 0.0f, 0.50f, 0.25f, rv_rgba(255, 185, 50, 230));
         }
+        for (int i = 0; i < RV_MAX_SHOCKWAVES; ++i) {
+            const rv_shockwave_t *sw = &g_weapons.shockwaves[i];
+            if (!sw->active) continue;
+            float pulse = 52.0f + 16.0f * sinf(g_weapons.anim_time * 22.0f);
+            rv_render_fx_quad(sw->pos, pulse, fx_id, 0.0f, 0.25f, 0.25f, 0.50f, rv_rgba(95, 225, 255, 240));
+        }
+        for (int i = 0; i < RV_MAX_FX_PARTICLES; ++i) {
+            const rv_fx_particle_t *p = &g_weapons.particles[i];
+            if (!p->active) continue;
+            float t = RV_CLAMP(p->age / RV_MAX(p->max_age, 0.05f), 0.0f, 1.0f);
+            uint8_t a = (uint8_t)RV_CLAMP((int)((1.0f - t) * 240.0f), 0, 240);
+            float sz  = p->size * (0.75f + 0.65f * t);
+            if (p->kind == RV_FX_EXPLOSION) {
+                rv_render_fx_quad(p->pos, sz, fx_id, 0.25f, 0.0f, 0.50f, 0.25f, rv_rgba(255, 195, 70, a));
+            } else if (p->kind == RV_FX_WATER_SPLASH) {
+                rv_render_fx_quad(p->pos, sz, fx_id, 0.50f, 0.25f, 0.75f, 0.50f, rv_rgba(110, 205, 255, a));
+            } else if (p->kind == RV_FX_ELECTRIC) {
+                rv_render_fx_quad(p->pos, sz, fx_id, 0.0f, 0.25f, 0.25f, 0.50f, rv_rgba(125, 230, 255, a));
+            } else {
+                rv_render_fx_quad(p->pos, sz * 0.7f, fx_id, 0.75f, 0.125f, 0.8125f, 0.1875f, rv_rgba(255, 165, 45, a));
+            }
+        }
+        rv_render_fx_end();
     }
 }
 
@@ -1198,7 +1202,10 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
 
     /* Step Player + up to 7 AI cars through the EXACT SAME 6-DOF physics engine! */
     uint64_t t_phys0 = plat_get_time_us();
-    rv_inst_colliders_t inst_cols = { &g_fin, g_inst_ncps, g_inst_model_count };
+    rv_inst_colliders_t inst_cols = {
+        &g_fin, g_inst_ncps, g_inst_model_count,
+        g_solid_fin_indices, g_solid_fin_count
+    };
     rv_car_step(&g_racer_phys[0], &g_racer_params[0], &g_ncp, &inst_cols, &p_in, dt);
     record_car_skidmarks(0);
 
@@ -1642,12 +1649,24 @@ static void run_race_frame(const rv_pad_state_t *pad, rv_game_state_t *state) {
                        g_prof.gif_q_total / 1024u,
                        g_prof.gif_q_peak / 1024u);
 
-        /* 6. Geometry & Culling Efficiency */
+        /* 6. Geometry, Draw Calls & Live Slowdown Bottleneck Indicator! */
+        const char *bot_tag = "OK60";
+        uint32_t    bot_col = rv_rgba(115, 255, 155, 255);
+        if (plat_get_fps() < 52.0f || g_prof.ee_busy_pct > 92.0f) {
+            bot_col = rv_rgba(255, 95, 95, 255);
+            if (g_prof.phys_ms > 4.0f)           bot_tag = "BOT:PH";
+            else if (g_prof.render_ee_ms > 11.f) bot_tag = "BOT:3D";
+            else if (st->draw_calls > 32u)       bot_tag = "BOT:DC";
+            else                                 bot_tag = "DROP30";
+        } else if (g_prof.ee_busy_pct > 78.0f || st->draw_calls > 28u) {
+            bot_col = rv_rgba(255, 220, 75, 255);
+            bot_tag = (st->draw_calls > 28u) ? "HI:DC" : "HI:EE";
+        }
         plat_draw_text(px + 8.0f, py + 122.0f, 0.95f, rv_rgba(200, 250, 185, 255),
-                       "TRI:%u M:%u/%u P:%d/%d",
-                       st->tris_submitted, st->meshes_visible, st->meshes_tested, props_vis, g_fin.count);
-        plat_draw_text(px + 8.0f, py + 136.0f, 0.92f, rv_rgba(175, 195, 215, 255),
-                       "CARS:%d/%d SKD:%d [UP:WPN SEL:HUD]", cars_vis, g_racer_count, skids_drawn);
+                       "TRI:%u DC:%u M:%u/%u",
+                       st->tris_submitted, st->draw_calls, st->meshes_visible, st->meshes_tested);
+        plat_draw_text(px + 8.0f, py + 136.0f, 0.92f, bot_col,
+                       "C:%d/%d P:%d/%d %s [UP:WPN]", cars_vis, g_racer_count, props_vis, g_fin.count, bot_tag);
     }
 
     plat_end_frame();

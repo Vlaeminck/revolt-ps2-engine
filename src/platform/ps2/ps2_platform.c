@@ -140,10 +140,13 @@ void plat_shutdown(void) {
     }
 }
 
+static bool g_ztest_state = true;
+
 void plat_begin_frame(uint32_t clear_rgba) {
     if (!g_gs) return;
     gsKit_clear(g_gs, ps2_rgba_to_gs(clear_rgba));
     gsKit_set_test(g_gs, GS_ZTEST_ON);
+    g_ztest_state = true;
 }
 
 void plat_end_frame(void) {
@@ -521,13 +524,14 @@ uint8_t *plat_vfs_read_file(const char *rel_path, rv_arena_t *arena, size_t *out
 }
 
 void plat_set_ztest(bool enable) {
-    if (!g_gs) return;
+    if (!g_gs || g_ztest_state == enable) return;
+    g_ztest_state = enable;
     gsKit_set_test(g_gs, enable ? GS_ZTEST_ON : GS_ZTEST_OFF);
 }
 
 void plat_draw_rect(float x, float y, float w, float h, uint32_t rgba) {
     if (!g_gs) return;
-    gsKit_set_test(g_gs, GS_ZTEST_OFF);
+    plat_set_ztest(false);
     gsKit_prim_sprite(g_gs, x, y, x + w, y + h, 0, ps2_rgba_to_gs(rgba));
 }
 
@@ -539,7 +543,7 @@ void plat_draw_text(float x, float y, float scale, uint32_t rgba, const char *fm
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    gsKit_set_test(g_gs, GS_ZTEST_OFF);
+    plat_set_ztest(false);
     u64 col = ps2_rgba_to_gs(rgba);
     float cx = x;
     float cy = y;

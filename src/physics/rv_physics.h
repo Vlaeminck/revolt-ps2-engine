@@ -8,6 +8,8 @@ typedef struct {
     const rv_fin_t *fin;
     const rv_ncp_t *ncps;
     int             ncp_count;
+    const int32_t  *solid_indices; /* Pre-filtered .fin indices with valid .ncp (skips non-solid props!) */
+    int             solid_count;
 } rv_inst_colliders_t;
 
 typedef enum {

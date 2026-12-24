@@ -23,6 +23,7 @@ typedef struct {
     uint32_t tris_submitted;
     uint32_t tris_clipped;
     uint32_t sky_faces_drawn;
+    uint32_t draw_calls;
 } rv_render_stats_t;
 
 /* Special forced_tpage values for rv_render_mesh_transformed() */
@@ -39,6 +40,11 @@ void rv_render_mesh_aura(const rv_mesh_t *mesh, const rv_mat4_t *model_mtx,
                          float inflate, uint32_t rgba_inner, uint32_t rgba_outer,
                          float pulse_phase);
 void rv_render_quad_3d_flat(rv_vec3_t p0, rv_vec3_t p1, rv_vec3_t p2, rv_vec3_t p3, uint32_t rgba);
+void rv_render_oil_puddle(rv_vec3_t center, rv_vec3_t normal, float radius, uint32_t seed);
+void rv_render_fx_begin(bool additive);
+void rv_render_fx_quad(rv_vec3_t world_pos, float half_size, int logical_id,
+                       float u0, float v0, float u1, float v1, uint32_t rgba);
+void rv_render_fx_end(void);
 void rv_render_billboard_fx(rv_vec3_t world_pos, float half_size, int logical_id,
                             float u0, float v0, float u1, float v1,
                             uint32_t rgba, bool additive);

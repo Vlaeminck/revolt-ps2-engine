@@ -392,36 +392,39 @@ static void test_real_assets(const char *assets_root) {
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_register_tex(RV_TPAGE_CAR_BASE + i, &t256), "LRU register 8 cars");
         CHECK(rv_vram_register_tex(RV_TPAGE_FX1, &t256), "LRU register FXPAGE1");
         CHECK(rv_vram_register_tex(RV_TPAGE_FX2, &t256), "LRU register FXPAGE2");
-        /* Plus 4 extra overflow slots (24 > 22 pool slots -> tests eviction!) */
-        for (int i = 26; i < 30; ++i) CHECK(rv_vram_register_tex(i, &t256), "LRU register overflow textures");
+        CHECK(rv_vram_register_tex(RV_TPAGE_ENV, &t256), "LRU register ENVROLL");
+        /* Plus 4 extra overflow slots (25 > 22 pool slots -> tests eviction!) */
+        for (int i = 27; i < 31; ++i) CHECK(rv_vram_register_tex(i, &t256), "LRU register overflow textures");
 
-        /* Frame 1: 10 track + 8 cars + 2 FX = 20 textures -> ZERO evictions! */
+        /* Frame 1: 10 track + 8 cars + 2 FX + 1 ENV = 21 textures <= 22 slots -> ZERO evictions! */
         rv_vram_begin_frame();
         for (int i = 0; i < 10; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU acquire track page");
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_CAR_BASE + i) >= 0, "LRU acquire 8 cars");
         CHECK(rv_vram_acquire_slot(RV_TPAGE_FX1) >= 0, "LRU acquire FX1");
         CHECK(rv_vram_acquire_slot(RV_TPAGE_FX2) >= 0, "LRU acquire FX2");
+        CHECK(rv_vram_acquire_slot(RV_TPAGE_ENV) >= 0, "LRU acquire ENVROLL");
         for (int i = 0; i < 3;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_SKY_FT + i) >= 0, "LRU acquire 3 visible sky faces");
         const rv_vram_stats_t *vs = rv_vram_get_stats();
-        CHECK(vs->frame_misses == 23 && vs->frame_evictions == 0, "10 track + 8 cars + 2 FX fit with ZERO evictions in 22 slots");
+        CHECK(vs->frame_misses == 24 && vs->frame_evictions == 0, "10 track + 8 cars + 2 FX + ENV fit with ZERO evictions in 22 slots");
         CHECK(rv_vram_used_bytes() / 1024u == 3738u, "GS VRAM strictly fixed at 3738/4096 KB (358 KB free!)");
 
-        /* Frame 2: steady-state 10 track + 8 cars + 2 FX -> 100% CACHE HITS, 0 KB DMA! */
+        /* Frame 2: steady-state 10 track + 8 cars + 2 FX + ENV -> 100% CACHE HITS, 0 KB DMA! */
         rv_vram_begin_frame();
         for (int i = 0; i < 10; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU hot track hit");
         for (int i = 0; i < 8;  ++i) CHECK(rv_vram_acquire_slot(RV_TPAGE_CAR_BASE + i) >= 0, "LRU hot 8-car hit");
-        CHECK(rv_vram_acquire_slot(RV_TPAGE_FX1) >= 0 && rv_vram_acquire_slot(RV_TPAGE_FX2) >= 0, "LRU hot FX hit");
+        CHECK(rv_vram_acquire_slot(RV_TPAGE_FX1) >= 0 && rv_vram_acquire_slot(RV_TPAGE_FX2) >= 0 && rv_vram_acquire_slot(RV_TPAGE_ENV) >= 0,
+              "LRU hot FX+ENV hit");
         vs = rv_vram_get_stats();
-        CHECK(vs->frame_hits == 20 && vs->frame_misses == 0 && vs->frame_dma_bytes == 0,
-              "8-car + FX steady-state achieves 100% hits and 0 KB DMA!");
+        CHECK(vs->frame_hits == 21 && vs->frame_misses == 0 && vs->frame_dma_bytes == 0,
+              "8-car + FX + ENV steady-state achieves 100% hits and 0 KB DMA!");
 
-        /* Frame 3: touch 4 overflow textures (24 > 22) -> clean LRU eviction of 2 oldest slots! */
+        /* Frame 3: touch 4 overflow textures (25 > 22) -> clean LRU eviction of 3 oldest slots! */
         rv_vram_begin_frame();
-        for (int i = 26; i < 30; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU overflow evict");
+        for (int i = 27; i < 31; ++i) CHECK(rv_vram_acquire_slot(i) >= 0, "LRU overflow evict");
         vs = rv_vram_get_stats();
-        printf("[VRAM LRU] fixed=%u/4096KB | 8-car+FX steady=0KB DMA | overflow evictions=%u\n",
+        printf("[VRAM LRU] fixed=%u/4096KB | 8-car+FX+ENV steady=0KB DMA | overflow evictions=%u\n",
                rv_vram_used_bytes() / 1024u, vs->frame_evictions);
-        CHECK(vs->frame_evictions == 2, "LRU cleanly evicted 2 oldest unseen slots on overflow");
+        CHECK(vs->frame_evictions == 3, "LRU cleanly evicted 3 oldest unseen slots on overflow");
     }
 
     /* 5. v0.8 Extra weapon models (ball.m, fuse.m, rings.m) */

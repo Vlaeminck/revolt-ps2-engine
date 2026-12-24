@@ -134,12 +134,16 @@ def stage_misc_models(assets_root: Path, iso_root: Path, cache_dir: Path, tex_jo
         else:
             print(f"[WARN] Shared misc model missing: {rel_src}")
     fx_ok = 0
-    for rel_fx, dst_fx in (("gfx/Fxpage1.BMP", "FXPAGE1.R2T"), ("gfx/Fxpage2.BMP", "FXPAGE2.R2T")):
+    for rel_fx, dst_fx, use_ck in (
+        ("gfx/Fxpage1.BMP", "FXPAGE1.R2T", True),
+        ("gfx/Fxpage2.BMP", "FXPAGE2.R2T", True),
+        ("gfx/Envroll.bmp", "ENVROLL.R2T", False),
+    ):
         fsrc = resolve_rel_ci(assets_root, rel_fx)
         if fsrc and fsrc.stat().st_size > 54:
-            queue_tex(tex_jobs, cache_dir, fsrc, dst / dst_fx, max_dim=256, use_colorkey=True)
+            queue_tex(tex_jobs, cache_dir, fsrc, dst / dst_fx, max_dim=256, use_colorkey=use_ck)
             fx_ok += 1
-    print(f"[MISC] Staged {ok}/{len(misc_map)} shared models + {fx_ok}/2 FX pages (Fxpage1/2)")
+    print(f"[MISC] Staged {ok}/{len(misc_map)} shared models + {fx_ok}/3 FX/Env pages (Fxpage1/2 + Envroll)")
     return ok
 
 
